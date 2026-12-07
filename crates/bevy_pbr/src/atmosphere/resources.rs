@@ -1119,6 +1119,17 @@ impl AtmosphereBindGroupLayouts {
 /// bounded by variance clipping in `clouds_reconstruct.wesl`.
 const CLOUD_RECON_NEW_SAMPLE_WEIGHT: f32 = 0.1;
 
+/// [`CLOUD_RECON_NEW_SAMPLE_WEIGHT`], or `ATM_DBG_RECON_WEIGHT=<w>` for the bevy-1u6.6 sweep.
+fn cloud_recon_new_sample_weight() -> f32 {
+    static W: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("ATM_DBG_RECON_WEIGHT")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .map_or(CLOUD_RECON_NEW_SAMPLE_WEIGHT, |w| w.clamp(0.0, 1.0))
+    })
+}
+
 /// Reprojection parameters for the checkerboarded cloud reconstruction pass.
 #[derive(Clone, Copy, ShaderType)]
 pub struct CloudsTemporalParams {
@@ -1243,7 +1254,7 @@ pub(super) fn prepare_clouds_temporal_params(
             cloud_motion: Vec3::new(motion.x, 0.0, motion.z),
             history_valid,
             cirrus_motion: Vec3::new(cirrus_motion.x, 0.0, cirrus_motion.z),
-            new_sample_weight: CLOUD_RECON_NEW_SAMPLE_WEIGHT,
+            new_sample_weight: cloud_recon_new_sample_weight(),
             cirrus_min_radius,
             history_exposure_scale: exposure / prev_exposure.max(f32::MIN_POSITIVE),
             prev_jitter_ndc,
