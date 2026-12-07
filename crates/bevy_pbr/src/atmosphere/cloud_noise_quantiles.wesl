@@ -17,7 +17,7 @@
 //   the mean (G) and variance (B) of the bubbles b; then the scheme row, texel i at cloud fraction
 //   p = (i / (width - 1))^2: R the threshold t that Y = g + r (b1 + s b2 + s^2 b3) exceeds with
 //   probability p (s = 8^-H the second and third taps; r the bubble weight), G the depth c of the
-//   mixed shell in Y (CLOUD_EDGE_SHELL times the mean of Y - t over the cloud), B the liquid-water
+//   mixed shell in Y (the edge shell times the mean of Y - t over the cloud), B the liquid-water
 //   magnitude 1 / E[min(Y - t, c) / c] over the cloud, A 1.
 //   Liquid water is min(Y - t, c) / c times the magnitude: linear in the excess within the shell,
 //   flat in the core (`clouds.wesl` cloud_scheme_density).
@@ -30,7 +30,8 @@
 @group(0) @binding(2) var profile_lut: texture_storage_2d<rgba16float, write>;
 
 struct QuantileParams {
-    _pad0: f32,
+    // Depth of the mixed edge shell (`VolumetricCloudLayer::cloud_edge_shell`, default 0.5).
+    edge_shell: f32,
     // Weight r of the thermal bubbles (`clouds.wesl` cloud_bubble_weight).
     bubble_weight: f32,
     _pad1: f32,
@@ -283,12 +284,13 @@ fn scheme_moments(t: f32, mean_d: f32, sigma_d: f32, total: f32) -> vec2<f32> {
     return out / total;
 }
 
-// Depth of the mixed shell, in units of the mean excess (must match clouds.wesl): liquid water
+// Depth of the mixed shell (params.edge_shell, `VolumetricCloudLayer::cloud_edge_shell`), in units
+// of the mean excess (clouds.wesl reads it from the scheme row, G): liquid water
 // grows linearly with the excess over the outer part of a cloud and is flat in its core. Fitted to
 // the aircraft composite of 1624 cumulus penetrations (Wang, Geerts & French 2009, Fig. 5a:
 // liquid water flat in the interior, dropping within ~10 % of the radius of the edge), rms 0.05
-// at cloud fractions 0.05-0.2 (.clouds-handoff/noise_study/physical_detail/edge_fit.py).
-const CLOUD_EDGE_SHELL: f32 = 0.5;
+// at cloud fractions 0.05-0.2 (.clouds-handoff/noise_study/physical_detail/edge_fit.py): the
+// default 0.5.
 
 // One invocation per scheme texel.
 @compute @workgroup_size(64)
@@ -318,7 +320,7 @@ fn scheme(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let t = 0.5 * (lo + hi);
     let mean_excess = max(scheme_moments(t, mean_d, sigma_d, mb.total).y / p, 1e-4);
-    let c = CLOUD_EDGE_SHELL * mean_excess;
+    let c = params.edge_shell * mean_excess;
     // E[min(Y - t, c)+] = E[(Y - t)+] - E[(Y - t - c)+].
     let shell = (scheme_moments(t, mean_d, sigma_d, mb.total).y
         - scheme_moments(t + c, mean_d, sigma_d, mb.total).y) / (c * p);

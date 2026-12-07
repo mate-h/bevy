@@ -1343,7 +1343,7 @@ wasm = true
 name = "atmosphere"
 path = "examples/3d/atmosphere.rs"
 doc-scrape-examples = true
-required-features = ["bevy_feathers"]
+required-features = ["bluenoise_texture", "bevy_feathers"]
 
 [package.metadata.example.atmosphere]
 name = "Atmosphere"

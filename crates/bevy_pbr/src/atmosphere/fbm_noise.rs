@@ -4,13 +4,13 @@
 //! which can be used for atmospheric effects like clouds, fog, and volumetric effects.
 
 use bevy_asset::{load_embedded_asset, AssetId, Assets};
-use bevy_image::Image;
 use bevy_ecs::{
     resource::Resource,
     system::{Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
-use bevy_math::{UVec2, UVec3};
+use bevy_image::Image;
+use bevy_math::{UVec2, UVec3, Vec2};
 use bevy_render::{
     render_resource::{binding_types::*, *},
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
@@ -24,8 +24,7 @@ use tracing::warn;
 use super::{
     cloud_profile::{
         constant_lean_texels, f32_to_f16, nubis_profile_texels, physical_lean_texels,
-        physical_profile_texels, CloudProfiles,
-        CLOUD_PROFILE_HEIGHT_RES, CLOUD_PROFILE_TYPE_RES,
+        physical_profile_texels, CloudProfiles, CLOUD_PROFILE_HEIGHT_RES, CLOUD_PROFILE_TYPE_RES,
     },
     perlin_worley_noise::{PerlinWorleyNoiseGenerated, PerlinWorleyNoiseTexture},
     VolumetricCloudLayer,
@@ -93,8 +92,27 @@ pub struct FbmNoiseParams {
     pub life_t: f32,
     /// 1 when the life cycle is on (`lifetime > 0`).
     pub life_enabled: u32,
+    /// Smoothstep edges of the coverage on the potential
+    /// ([`crate::VolumetricCloudLayer::weather_coverage_edges`]).
+    pub coverage_edge0: f32,
+    pub coverage_edge1: f32,
+    /// [`crate::VolumetricCloudLayer::weather_coverage_levels`] as a cut and gain:
+    /// `saturate((coverage - cut) * gain)`.
+    pub coverage_cut: f32,
+    pub coverage_gain: f32,
     pub _pad0: u32,
-    pub _pad1: u32,
+}
+
+impl FbmNoiseParams {
+    /// The coverage remap of a layer's [`crate::GpuCloudLayers`]: smoothstep edges and levels.
+    pub fn with_coverage_remap(mut self, edges: Vec2, levels: Vec2) -> Self {
+        self.coverage_edge0 = edges.x;
+        // smoothstep is undefined for edge0 >= edge1.
+        self.coverage_edge1 = edges.y.max(edges.x + 1e-4);
+        self.coverage_cut = levels.x;
+        self.coverage_gain = 1.0 / (levels.y - levels.x).max(1e-4);
+        self
+    }
 }
 
 impl Default for FbmNoiseParams {
@@ -107,8 +125,11 @@ impl Default for FbmNoiseParams {
             persistence: 0.5,
             life_t: 0.5,
             life_enabled: 0,
+            coverage_edge0: 0.40,
+            coverage_edge1: 0.75,
+            coverage_cut: 0.0,
+            coverage_gain: 1.0,
             _pad0: 0,
-            _pad1: 0,
         }
     }
 }
@@ -205,7 +226,10 @@ impl FromWorld for FbmNoisePipeline {
             ..default()
         });
 
-        Self { pipeline, cirrus_pipeline }
+        Self {
+            pipeline,
+            cirrus_pipeline,
+        }
     }
 }
 
@@ -283,7 +307,9 @@ pub fn init_fbm_noise_texture(
         dimension: TextureDimension::D2,
         // Weather map (coverage, type, density scale, spare).
         format: TextureFormat::Rgba16Float,
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+        usage: TextureUsages::STORAGE_BINDING
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_SRC,
         view_formats: &[],
     };
 
@@ -301,7 +327,9 @@ pub fn init_fbm_noise_texture(
         sample_count: 1,
         dimension: TextureDimension::D2,
         format: formats.cirrus,
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+        usage: TextureUsages::STORAGE_BINDING
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let cirrus_view = cirrus_texture.create_view(&TextureViewDescriptor::default());
@@ -335,7 +363,8 @@ pub fn init_fbm_noise_texture(
     let identity: Vec<u8> = (0..(CLOUD_NOISE_QUANTILE_ROWS + 1) * CLOUD_PROFILE_HEIGHT_RES as u32)
         .flat_map(|i| {
             let row = i / CLOUD_PROFILE_HEIGHT_RES as u32;
-            let q = (i as usize % CLOUD_PROFILE_HEIGHT_RES) as f32 / (CLOUD_PROFILE_HEIGHT_RES - 1) as f32;
+            let q = (i as usize % CLOUD_PROFILE_HEIGHT_RES) as f32
+                / (CLOUD_PROFILE_HEIGHT_RES - 1) as f32;
             if row < CLOUD_NOISE_QUANTILE_ROWS {
                 [q, q, q, 0.0]
             } else {
@@ -382,7 +411,9 @@ pub fn init_fbm_noise_texture(
         sample_count: 1,
         dimension: TextureDimension::D3,
         format: TextureFormat::Rgba16Float,
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+        usage: TextureUsages::STORAGE_BINDING
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let scheme_noise_view = scheme_noise.create_view(&TextureViewDescriptor::default());
@@ -503,7 +534,8 @@ pub(crate) fn extract_cloud_profiles(
     };
     // Lean rows: the physical set's own, else a constant updraft at the layer's speed (an image
     // carries no updraft; the Nubis and envelope modes lean analytically in the shader).
-    let lean = (!matches!(profiles, CloudProfiles::Physical)).then(|| layer.updraft_speed.to_bits());
+    let lean =
+        (!matches!(profiles, CloudProfiles::Physical)).then(|| layer.updraft_speed.to_bits());
     if last_lean.as_ref() != Some(&lean) {
         pending.1 = Some(match lean {
             None => physical_lean_texels().to_vec(),
@@ -583,7 +615,8 @@ pub struct CloudNoiseQuantilePipeline {
 #[derive(Clone, Copy, ShaderType, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct CloudNoiseQuantileParams {
-    _pad0: f32,
+    /// [`crate::VolumetricCloudLayer::cloud_edge_shell`].
+    edge_shell: f32,
     bubble_weight: f32,
     _pad1: f32,
     _pad2: f32,
@@ -628,7 +661,7 @@ impl FromWorld for CloudNoiseQuantilePipeline {
 
 /// Bakes the physical cloud scheme's fluctuation texture (g, g^2, b, b^2 with a box-filtered mip
 /// chain) and tabulates the scheme (`cloud_noise_quantiles.wesl`) once the shape noise exists,
-/// and again when the first cloud layer's bubble weight changes (must match `clouds.wesl`
+/// and again when the first cloud layer's bubble weight or edge shell changes (must match `clouds.wesl`
 /// cloud_bubble_weight).
 pub fn compute_cloud_noise_quantiles(
     render_device: Res<RenderDevice>,
@@ -641,7 +674,7 @@ pub fn compute_cloud_noise_quantiles(
     mip_pipeline: Res<super::perlin_worley_noise::NoiseMipDownsamplePipeline>,
     mip_layout: Res<super::perlin_worley_noise::NoiseMipDownsampleBindGroupLayout>,
     layers: Query<&crate::GpuCloudLayers>,
-    mut last: Local<Option<u32>>,
+    mut last: Local<Option<(u32, u32)>>,
 ) {
     let (Some(profile), Some(noise)) = (profile, noise) else {
         return;
@@ -653,7 +686,8 @@ pub fn compute_cloud_noise_quantiles(
         return;
     }
     let bubble_weight = cloud_bubble_weight(layer.detail_strength);
-    let key = bubble_weight.to_bits();
+    let edge_shell = layer.cloud_edge_shell;
+    let key = (bubble_weight.to_bits(), edge_shell.to_bits());
     if last.as_ref() == Some(&key) {
         return;
     }
@@ -683,7 +717,7 @@ pub fn compute_cloud_noise_quantiles(
     let params = render_device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some("cloud_noise_quantile_params"),
         contents: bytemuck::bytes_of(&CloudNoiseQuantileParams {
-            _pad0: 0.0,
+            edge_shell,
             bubble_weight,
             _pad1: 0.0,
             _pad2: 0.0,
@@ -837,16 +871,38 @@ pub fn generate_fbm_noise_once(
         Option<&bevy_render::camera::ExtractedCamera>,
     )>,
     mut last_life_t: Local<Option<f32>>,
+    mut last_remap: Local<Option<[u32; 4]>>,
     mut cirrus_done: Local<bool>,
     mut noise_generated: ResMut<NoiseGenerated>,
 ) {
-    let life = layers
-        .iter()
-        .filter(|(layer, ..)| layer.cloud_density > 0.0 && layer.lifetime > 0.0)
-        .min_by_key(|(_, view, camera)| {
-            (camera.map_or(isize::MAX, |c| c.order), view.retained_view_entity.main_entity.id())
-        })
-        .map(|(layer, ..)| layer.evolution_time / layer.lifetime + 0.5);
+    let first_cumulus = |life_cycle: bool| {
+        layers
+            .iter()
+            .filter(move |(layer, ..)| {
+                layer.cloud_density > 0.0 && (!life_cycle || layer.lifetime > 0.0)
+            })
+            .min_by_key(|(_, view, camera)| {
+                (
+                    camera.map_or(isize::MAX, |c| c.order),
+                    view.retained_view_entity.main_entity.id(),
+                )
+            })
+            .map(|(layer, ..)| layer)
+    };
+    let life = first_cumulus(true).map(|layer| layer.evolution_time / layer.lifetime + 0.5);
+    // The coverage remap: that of the lowest-order camera's cumulus layer (with or without a life
+    // cycle); the defaults without one.
+    let remap = first_cumulus(false).map_or_else(FbmNoiseParams::default, |layer| {
+        FbmNoiseParams::default()
+            .with_coverage_remap(layer.weather_coverage_edges, layer.weather_coverage_levels)
+    });
+    let remap_key = [
+        remap.coverage_edge0,
+        remap.coverage_edge1,
+        remap.coverage_cut,
+        remap.coverage_gain,
+    ]
+    .map(f32::to_bits);
     // Re-bake only when the phase moved by > 1/2000 of a cycle (a weight change far below
     // visibility; at 1x with a 20 min life time that is every ~0.6 s), or the life cycle was
     // turned on or off.
@@ -855,6 +911,7 @@ pub fn generate_fbm_noise_once(
         (None, None) => true,
         _ => false,
     };
+    let unchanged = unchanged && *last_remap == Some(remap_key);
     if noise_generated.0 && unchanged && *cirrus_done {
         return;
     }
@@ -862,7 +919,7 @@ pub fn generate_fbm_noise_once(
         let params = FbmNoiseParams {
             life_t: life.unwrap_or(0.5),
             life_enabled: life.is_some() as u32,
-            ..FbmNoiseParams::default()
+            ..remap
         };
         render_queue.write_buffer(&params_buffer.buffer, 0, bytemuck::cast_slice(&[params]));
     }
@@ -893,11 +950,14 @@ pub fn generate_fbm_noise_once(
 
         // The cirrus generating field does not evolve: generate it once.
         if !*cirrus_done {
-            if let Some(cirrus_pipeline) = pipeline_cache.get_compute_pipeline(pipeline.cirrus_pipeline) {
+            if let Some(cirrus_pipeline) =
+                pipeline_cache.get_compute_pipeline(pipeline.cirrus_pipeline)
+            {
                 compute_pass.set_pipeline(cirrus_pipeline);
                 for (mip, mip_bind_group) in bind_group.cirrus_bind_groups.iter().enumerate() {
                     compute_pass.set_bind_group(0, mip_bind_group, &[]);
-                    let n = get_noise_dispatch_size(UVec2::splat((CIRRUS_TEXTURE_SIZE >> mip).max(1)));
+                    let n =
+                        get_noise_dispatch_size(UVec2::splat((CIRRUS_TEXTURE_SIZE >> mip).max(1)));
                     compute_pass.dispatch_workgroups(n.x, n.y, 1);
                 }
                 *cirrus_done = true;
@@ -910,4 +970,5 @@ pub fn generate_fbm_noise_once(
 
     noise_generated.0 = true;
     *last_life_t = life;
+    *last_remap = Some(remap_key);
 }

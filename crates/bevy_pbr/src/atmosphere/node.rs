@@ -46,6 +46,7 @@ pub fn atmosphere_luts(
     mut per_view: bevy_ecs::system::ResMut<PerViewLutState>,
     pipeline_cache: Res<PipelineCache>,
     frame_count: Res<bevy_diagnostic::FrameCount>,
+    voxel_image: Res<super::voxel_cloud::ExtractedVoxelCloud>,
     mut ctx: RenderContext,
 ) {
     let (
@@ -524,8 +525,8 @@ pub fn atmosphere_luts(
                 // frame and the solve takes 8 iterations (red-black SOR on this grid: 8 cut the
                 // error of a 30-degree change to 0.25 of its start, against 0.65 for one).
                 // Otherwise one slice of the source and one iteration per frame.
-                let turning = !full_build
-                    && light_turn.is_some_and(|t| t.recent > t.field_tolerance);
+                let turning =
+                    !full_build && light_turn.is_some_and(|t| t.recent > t.field_tolerance);
                 if full_build {
                     steps.push(("cloud_diffusion_reset", vec![(reset, g)]));
                     steps.push(("cloud_diffusion_source", vec![(source, g)]));
@@ -596,8 +597,7 @@ pub fn atmosphere_luts(
             use super::resources::{CLOUD_SUN_OD_CYCLE, CLOUD_SUN_OD_RES_XY, CLOUD_SUN_OD_RES_Z};
             let grid_id = textures.cloud_sun_od_a.texture.id();
             let full_build = state.sun_od_texture != Some(grid_id);
-            let turning =
-                !full_build && light_turn.is_some_and(|t| t.recent > t.sun_od_tolerance);
+            let turning = !full_build && light_turn.is_some_and(|t| t.recent > t.sun_od_tolerance);
             let stage = frame_count.0 % CLOUD_SUN_OD_CYCLE;
             let n = CLOUD_SUN_OD_RES_XY.div_ceil(8);
             let offsets = [
@@ -631,6 +631,83 @@ pub fn atmosphere_luts(
                 pass.set_bind_group(0, back_bg, &offsets);
                 pass.dispatch_workgroups(n, n, CLOUD_SUN_OD_RES_Z / CLOUD_SUN_OD_CYCLE);
             }
+        }
+    }
+
+    // Sun optical-depth volume of the voxel cloud's box (`cloud_field.wesl` `voxel_sun_od`), the
+    // global grid's scheme in the box's own lattice: double-buffered, the back buffer takes 1/8
+    // of its slices per frame and is published once all 8 stages are in; the front buffer is
+    // written in full on a view's first build and whenever the voxel cloud's image or box
+    // changes (the cloud pass reads it in the same frame); the whole back buffer is rebuilt and
+    // published every frame while the light turns by more than one box cell over the box's
+    // longest sun path (its diagonal) within the light-turn window (`CloudLightTurn`).
+    if let (
+        Some(cloud_layer_uniforms_offset),
+        Some([back_bg, front_bg]),
+        Some(pipeline),
+        Some(layers),
+    ) = (
+        cloud_layer_uniforms_offset.as_ref(),
+        bind_groups.cloud_voxel_sun_od.as_ref(),
+        pipeline_cache.get_compute_pipeline(pipelines.cloud_voxel_sun_od),
+        gpu_cloud_layers,
+    ) {
+        use super::resources::CLOUD_SUN_OD_CYCLE;
+        let size = textures.cloud_voxel_sun_od_a.texture.size();
+        let res = UVec3::new(size.width, size.height, size.depth_or_array_layers);
+        let grid_id = textures.cloud_voxel_sun_od_a.texture.id();
+        let key = (
+            voxel_image.image,
+            layers.voxel_uvw_from_atmosphere,
+            layers.voxel_density.to_bits(),
+        );
+        let full_build =
+            state.voxel_sun_od_texture != Some(grid_id) || state.voxel_sun_od_key != Some(key);
+        // The box's metres per texture coordinate (`voxel_cloud_extent_m`): a turn by d_theta
+        // moves the far end of the longest sun path by its length times d_theta.
+        let m = layers.voxel_uvw_from_atmosphere;
+        let extent = bevy_math::Vec3::new(
+            1.0 / m.row(0).truncate().length(),
+            1.0 / m.row(1).truncate().length(),
+            1.0 / m.row(2).truncate().length(),
+        );
+        let cell = (extent / res.as_vec3()).min_element();
+        let tolerance = cell / extent.length().max(1e-3);
+        let turning = !full_build && light_turn.is_some_and(|t| t.recent > tolerance);
+        let stage = frame_count.0 % CLOUD_SUN_OD_CYCLE;
+        let offsets = [
+            atmosphere_uniforms_offset.index(),
+            settings_uniforms_offset.index(),
+            view_uniforms_offset.offset,
+            lights_uniforms_offset.offset,
+            cloud_layer_uniforms_offset.index(),
+        ];
+        let (nx, ny) = (res.x.div_ceil(8), res.y.div_ceil(8));
+        let mut pass = labelled_compute_pass!("cloud_voxel_sun_od");
+        pass.set_pipeline(pipeline);
+        if full_build {
+            state.voxel_sun_od_texture = Some(grid_id);
+            state.voxel_sun_od_key = Some(key);
+            state.voxel_sun_od_mask = 0;
+            pass.set_bind_group(0, front_bg, &offsets);
+            pass.dispatch_workgroups(nx, ny, res.z);
+        } else if turning {
+            state.voxel_sun_od_mask = 0;
+            state.voxel_sun_od_front_b = !state.voxel_sun_od_front_b;
+            pass.set_bind_group(0, back_bg, &offsets);
+            pass.dispatch_workgroups(nx, ny, res.z);
+        } else {
+            if stage == 0 {
+                state.voxel_sun_od_mask = 0;
+            }
+            state.voxel_sun_od_mask |= 1 << stage;
+            if state.voxel_sun_od_mask == (1u32 << CLOUD_SUN_OD_CYCLE) - 1 {
+                state.voxel_sun_od_mask = 0;
+                state.voxel_sun_od_front_b = !state.voxel_sun_od_front_b;
+            }
+            pass.set_bind_group(0, back_bg, &offsets);
+            // Slices z = stage + 8 i (`voxel_sun_od`): one group per i.
+            pass.dispatch_workgroups(nx, ny, res.z.div_ceil(CLOUD_SUN_OD_CYCLE));
         }
     }
 
@@ -749,7 +826,8 @@ pub fn atmosphere_luts(
 
     // The map's mip chain (`cloud_shadow_mips.wesl`): lookups read it at their pixel footprint.
     if cloud_layer_uniforms_offset.is_some()
-        && let Some(mips_pipeline) = pipeline_cache.get_compute_pipeline(pipelines.cloud_shadow_mips)
+        && let Some(mips_pipeline) =
+            pipeline_cache.get_compute_pipeline(pipelines.cloud_shadow_mips)
     {
         let texture = &textures.cloud_shadow_map.texture;
         let layout = pipeline_cache.get_bind_group_layout(&layouts.cloud_shadow_mips);
@@ -820,11 +898,7 @@ pub fn atmosphere_luts(
                 pass.set_bind_group(0, &bind_groups[k], &offsets);
                 // The material, shadow and scattering passes cover every froxel; the slice scan
                 // is one thread per tile marching the slices.
-                let groups = if k < 3 {
-                    tiles.with_z(grid.z)
-                } else {
-                    tiles
-                };
+                let groups = if k < 3 { tiles.with_z(grid.z) } else { tiles };
                 pass.dispatch_workgroups(groups.x, groups.y, groups.z);
                 pass_span.end(&mut pass);
             }
@@ -858,7 +932,7 @@ pub fn render_sky(
         &AtmosphereTextures,
         Option<&RenderSkyHazePipelineId>,
         Option<&crate::light_probe::generate::RenderEnvironmentMap>,
-        &ExtractedView,
+        (&ExtractedView, bevy_ecs::query::Has<super::CloudIsolation>),
     )>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<AtmosphereLutPipelines>,
@@ -887,7 +961,7 @@ pub fn render_sky(
         textures,
         haze_pipeline_id,
         env_map,
-        extracted_view,
+        (extracted_view, isolate),
     ) = view.into_inner();
 
     let Some(render_sky_pipeline) = pipeline_cache.get_render_pipeline(render_sky_pipeline_id.0)
@@ -960,9 +1034,24 @@ pub fn render_sky(
         for (name, t, bpt, ext) in [
             ("field_ext", &textures.cloud_field_ext.texture, 8, "rgba16f"),
             ("field_esc", &textures.cloud_field_esc.texture, 8, "rgba16f"),
-            ("field_diff", &textures.cloud_field_diff.texture, 8, "rgba16f"),
-            ("field_diff_u", &textures.cloud_field_diff_u.texture, 0, "f32"),
-            ("field_diff_src", &textures.cloud_field_diff_src.texture, 0, "f32"),
+            (
+                "field_diff",
+                &textures.cloud_field_diff.texture,
+                8,
+                "rgba16f",
+            ),
+            (
+                "field_diff_u",
+                &textures.cloud_field_diff_u.texture,
+                0,
+                "f32",
+            ),
+            (
+                "field_diff_src",
+                &textures.cloud_field_diff_src.texture,
+                0,
+                "f32",
+            ),
             // The sun optical-depth grid's two buffers (`cloud_field.wesl` sun_od): r = int
             // density ds along the light, g = the centre's density, ba = build cell.
             ("sun_od_a", &textures.cloud_sun_od_a.texture, 0, "rgba16f"),
@@ -1044,10 +1133,11 @@ pub fn render_sky(
         cloud_layer_uniforms_offset.as_ref(),
         atmosphere_bind_groups.clouds_raymarch.as_ref(),
         pipeline_cache.get_compute_pipeline(
-            if atmosphere_bind_groups.clouds_raymarch_multisampled {
-                pipelines.clouds_raymarch_msaa
-            } else {
-                pipelines.clouds_raymarch
+            match (atmosphere_bind_groups.clouds_raymarch_multisampled, isolate) {
+                (true, false) => pipelines.clouds_raymarch_msaa,
+                (false, false) => pipelines.clouds_raymarch,
+                (true, true) => pipelines.clouds_raymarch_msaa_isolate,
+                (false, true) => pipelines.clouds_raymarch_isolate,
             },
         ),
     ) {
@@ -1286,6 +1376,17 @@ pub struct ViewLutState {
     sun_od_texture: Option<bevy_render::render_resource::TextureId>,
     sun_od_front_b: bool,
     sun_od_mask: u32,
+    /// Sun optical-depth volume of the voxel cloud's box (`cloud_field.wesl` `voxel_sun_od`), as
+    /// the grid's: the texture set and the voxel cloud (image, box transform, density bits) it was built for,
+    /// the published buffer and the cycle's stages.
+    voxel_sun_od_texture: Option<bevy_render::render_resource::TextureId>,
+    voxel_sun_od_key: Option<(
+        Option<bevy_asset::AssetId<bevy_image::Image>>,
+        bevy_math::Mat4,
+        u32,
+    )>,
+    voxel_sun_od_front_b: bool,
+    voxel_sun_od_mask: u32,
     /// The froxel grid's temporal state (`volumetrics.rs`).
     volumetrics: super::volumetrics::VolumetricsViewState,
 }
@@ -1307,6 +1408,14 @@ impl PerViewLutState {
         self.views
             .get(&view)
             .is_some_and(|(_, state)| state.sun_od_front_b)
+    }
+
+    /// Which buffer of the voxel cloud's sun optical-depth volume the cloud pass of `view` reads
+    /// this frame: b when true, else a (as [`Self::sun_od_front_b`]).
+    pub fn voxel_sun_od_front_b(&self, view: RetainedViewEntity) -> bool {
+        self.views
+            .get(&view)
+            .is_some_and(|(_, state)| state.voxel_sun_od_front_b)
     }
 
     /// Whether `view` has completed a full build of the cloud field into `field`. A field that

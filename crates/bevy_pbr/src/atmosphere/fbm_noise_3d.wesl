@@ -12,8 +12,13 @@ struct FbmParams {
     persistence: f32,
     life_t: f32,
     life_enabled: u32,
+    // VolumetricCloudLayer::weather_coverage_edges: smoothstep edges on the potential.
+    coverage_edge0: f32,
+    coverage_edge1: f32,
+    // VolumetricCloudLayer::weather_coverage_levels as a cut and gain: saturate((c - cut) * gain).
+    coverage_cut: f32,
+    coverage_gain: f32,
     _pad0: u32,
-    _pad1: u32,
 }
 
 @group(0) @binding(14) var<uniform> fbm_params: FbmParams;
@@ -90,8 +95,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         potential = 0.5 + (wa * (a - 0.5) + wb * (b - 0.5)) * inverseSqrt(wa * wa + wb * wb);
         cloud_type = wa * weather_type(oa) + wb * weather_type(ob);
     }
-    // Cumulus-style coverage: carve out clear sky between distinct cells.
-    let coverage = smoothstep(0.40, 0.75, potential);
+    // Cumulus-style coverage: carve out clear sky between distinct cells (default edges 0.40,
+    // 0.75), then the layer's levels (default cut 0, gain 1: unchanged). Here, not in the
+    // weather window, so the remap holds over the whole map, out to the horizon.
+    let coverage = saturate(
+        (smoothstep(fbm_params.coverage_edge0, fbm_params.coverage_edge1, potential) - fbm_params.coverage_cut)
+            * fbm_params.coverage_gain,
+    );
     // Density scale (Nubis NVDF): 1 = full density. The procedural map does not modulate it
     // (LWC sets the physical magnitude); a painted weather map can.
     let density_scale = 1.0;

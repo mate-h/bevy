@@ -426,7 +426,6 @@ fn gather_light_probes<C>(
     view_query: Extract<
         Query<
             (
-                Entity,
                 RenderEntity,
                 &GlobalTransform,
                 &VisibleEntities,
@@ -453,13 +452,12 @@ fn gather_light_probes<C>(
     C: LightProbeComponent,
 {
     // Regular (non-omnidirectional) cameras.
-    for (main_entity, view_entity, view_transform, visible_entities, view_component, is_omni) in
+    for (view_entity, view_transform, visible_entities, view_component, is_omni) in
         view_query.iter()
     {
         if is_omni {
             continue;
         }
-        let _ = main_entity;
         assign_light_probes_to_view(
             view_entity,
             view_transform,

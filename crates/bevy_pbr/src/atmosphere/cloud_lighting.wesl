@@ -16,7 +16,7 @@ import package::atmosphere::{
     functions::{
         sample_transmittance_lut, sample_sky_view_lut, sample_cloud_shadow_map, cloud_shadow_frame,
         cloud_shadow_ground_uv, cloud_shadow_optical_depth, cloud_far_transmittance,
-        cloud_mie_phase, CLOUD_MIE_MEAN_COS, GOLDEN_RATIO_FRAC,
+        cloud_mie_phase, CLOUD_MIE_MEAN_COS, CLOUD_MIE_W_D, GOLDEN_RATIO_FRAC,
     },
     clouds::{
         get_cloud_medium_density_lod, cloud_layer, cloud_field_uvw, cloud_field_voxel_m,
@@ -28,8 +28,12 @@ import package::atmosphere::clouds::{CLOUD_LIGHT_TAP_STEP_M, CLOUD_LIGHT_TAP_GRO
 import package::atmosphere::clouds::{
     cloud_sun_od_step_m, cloud_sun_od_voxel_m, CLOUD_SUN_OD_RES_XY, CLOUD_SUN_OD_RES_Z,
     CLOUD_SUN_OD_LOCAL_TAPS, cloud_layer_segment, cloud_field_origin_from_cell, cloud_field_frame_xz,
-    CLOUD_FIELD_EXTENT_M,
+    CLOUD_FIELD_EXTENT_M, voxel_cloud_uvw, voxel_cloud_voxel_m,
 };
+@if(CLOUD_VOXEL_SUN_OD)
+import package::atmosphere::clouds::voxel_cloud_extent_m;
+@if(CLOUD_VOXEL_SUN_OD)
+import package::atmosphere::voxel_sun_od::{voxel_sun_od_dir_uvw, voxel_sun_od_exit_m, voxel_sun_od_step_m};
 
 // Escape probability of multiply scattered light (r) and the vertical optical depths to the
 // layer top (g) and bottom (b) (cloud_field.wesl `escape`; cell from cloud_field_sdf).
@@ -42,6 +46,39 @@ import package::atmosphere::clouds::{
 // the centre, ba = build cell.
 @if(CLOUD_SUN_OD_GRID)
 @group(0) @binding(69) var cloud_sun_od: texture_3d<f32>;
+// Sun optical depth of the voxel cloud's box (`cloud_field.wesl` voxel_sun_od,
+// `voxel_sun_od.wesl`): r = int density ds along the first light from the cell centre to the
+// box's exit, g = the density at the centre. 1x1x1 without a voxel cloud.
+@if(CLOUD_VOXEL_SUN_OD)
+@group(0) @binding(89) var cloud_voxel_sun_od: texture_3d<f32>;
+
+/// The box volume's integral at the box point `uvw` (density x metres along `l` to the box's
+/// exit) and the distance from it to that exit: `cloud_sun_od_read`'s scheme in the box's
+/// lattice (the nearest cell to the point displaced by `jitter` less half a cell, its integral
+/// carried to the point by its density, first order, floored at 0). The box is a rotated,
+/// scaled cube: a texture-coordinate offset is metres along the box's axes times its extent.
+@if(CLOUD_VOXEL_SUN_OD)
+fn voxel_sun_od_read(uvw: vec3<f32>, l: vec3<f32>, jitter: vec3<f32>) -> vec2<f32> {
+    let res = vec3<f32>(textureDimensions(cloud_voxel_sun_od));
+    let st = uvw * res - 0.5;
+    let c = clamp(vec3<i32>(round(st + jitter - 0.5)), vec3(0), vec3<i32>(res) - 1);
+    let v = textureLoad(cloud_voxel_sun_od, c, 0);
+    let ext = voxel_cloud_extent_m();
+    let l_uvw = voxel_sun_od_dir_uvw(l);
+    let along = dot((st - vec3<f32>(c)) / res * ext, l_uvw * ext);
+    return vec2(max(v.r - v.g * along, 0.0), voxel_sun_od_exit_m(uvw, l_uvw));
+}
+
+/// The box volume, trilinear, at an atmosphere-space point (r, g as stored; zero outside the box):
+/// the part of a global grid voxel's integral inside the box (`cloud_sun_od_read`).
+@if(CLOUD_VOXEL_SUN_OD)
+fn voxel_sun_od_at(p: vec3<f32>) -> vec2<f32> {
+    let uvw = voxel_cloud_uvw(p);
+    if (uvw.x < 0.0) {
+        return vec2(0.0);
+    }
+    return textureSampleLevel(cloud_voxel_sun_od, atmosphere_lut_sampler, uvw, 0.0).rg;
+}
 
 /// The grid's integral at `p` (density x metres along `l` from p to the exit) and the distance
 /// from p to that exit. One voxel is read: the nearest to p displaced by `jitter` (uniform in
@@ -60,16 +97,29 @@ import package::atmosphere::clouds::{
 /// field's x/z and the radius: the up vector does not turn within a voxel). The exit is
 /// geometry (the layer shell, `cloud_layer_segment`, and the field's horizontal square), not
 /// stored: the cloud shadow map is read there.
+///
+/// CLOUD_VOXEL_SUN_OD: a grid voxel whose centre lies in the voxel cloud's box stores the
+/// integral beyond the box only, and density 0 (`cloud_field.wesl` sun_od). A read that already
+/// counted the box (`beyond_box`: from the box's exit, after `voxel_sun_od_read`) takes it as
+/// is; any other read adds the box volume's part at the voxel centre (and its density), which
+/// restores the voxel's whole integral.
 @if(CLOUD_SUN_OD_GRID)
-fn cloud_sun_od_read(p: vec3<f32>, l: vec3<f32>, mu: f32, uvw: vec3<f32>, cell: vec2<f32>, jitter: vec3<f32>) -> vec2<f32> {
+fn cloud_sun_od_read(p: vec3<f32>, l: vec3<f32>, mu: f32, uvw: vec3<f32>, cell: vec2<f32>, jitter: vec3<f32>, beyond_box: bool) -> vec2<f32> {
     let res = vec3(f32(CLOUD_SUN_OD_RES_XY), f32(CLOUD_SUN_OD_RES_XY), f32(CLOUD_SUN_OD_RES_Z));
     let vox = cloud_sun_od_voxel_m();
     let dz = (cloud_layer.cloud_layer_end - cloud_layer.cloud_layer_start) / f32(CLOUD_SUN_OD_RES_Z);
     let st = uvw * res - 0.5;
     let c = clamp(vec3<i32>(round(st + jitter - 0.5)), vec3(0), vec3<i32>(res) - 1);
-    let v = textureLoad(cloud_sun_od, c, 0);
+    var v = textureLoad(cloud_sun_od, c, 0);
     // (p - c_i) in metres: grid x -> atmosphere x, grid y -> atmosphere z, grid z -> radius.
     let d = (st - vec3<f32>(c)) * vec3(vox, vox, dz);
+    @if(CLOUD_VOXEL_SUN_OD) {
+        if (!beyond_box && cloud_layer.voxel_enabled != 0u) {
+            let up = p / length(p);
+            let b = voxel_sun_od_at(p - vec3(d.x, 0.0, d.y) - up * d.z);
+            v = vec4(v.r + b.x, select(v.g, b.y, b.x > 0.0 || b.y > 0.0), v.ba);
+        }
+    }
     let along = d.x * l.x + d.y * l.z + d.z * mu;
     let od = max(v.r - v.g * along, 0.0);
     var s_exit = 0.0;
@@ -104,14 +154,16 @@ fn cloud_field_diffuse_sample(p: vec3<f32>, cell: vec2<f32>) -> vec4<f32> {
 /// The diffusion solution's in-scatter toward the camera, per unit sun irradiance in units of
 /// U (the cloud pass's multiple-scattering source is E (.) / (4 pi) per unit sigma_s), and U.
 /// The Eddington diffuse radiance is I(w) = (U + 3 F.w) / (4 pi) with the diffuse flux
-/// F = -D grad U, D = 1 / (3 sigma') (cloud_field.wesl); in-scattered by the droplet phase
+/// F = -D grad U, D = 1 / (3 (1 - g) sigma) (cloud_field.wesl); in-scattered by the droplet phase
 /// function (first moment g) it gives the source (U + 3 g F.w) / (4 pi) for light leaving along
 /// w = -ray_dir (Joseph, Wiscombe & Weinman 1976, eq. 3-6: the first-moment term). U grows inward
 /// from a cloud's surface (Marshak: outward flux U / 2), so faces seen from outside send more than
 /// U / (4 pi). F.w from a central difference of U along the ray over one cell. Only the flux of
-/// the diffusion term: the beam's own first moment (g' T'_sun along the sun) is not representable
-/// by this linear expansion with g ~ 0.88 (negative radiance near sunlit faces) and stays in the
-/// forward-peak beam term. IPRT C2 cube vs MYSTIC on this grid, all 9 views
+/// the diffusion term: the beam's own first moment (g T'_sun along the sun, cloud_field.wesl) is
+/// not representable by this linear expansion with g ~ 0.88 (negative radiance near sunlit faces;
+/// homogeneous box, sun 35 deg: the sunlit face seen from the sun's side x 0.27, IPRT C2 all views
+/// 0.97 -> 0.79 vs MYSTIC,
+/// scratchpad e3a14/box3d.py) and stays in the forward-peak beam term. IPRT C2 cube vs MYSTIC on this grid, all 9 views
 /// (.clouds-handoff/validation/iprt_c2/c2_grid.py): 0.79 -> 0.89, 0.79-1.06 per view.
 fn cloud_field_diffuse_toward(p: vec3<f32>, ray_dir: vec3<f32>) -> vec2<f32> {
     let cell = textureLoad(cloud_field_diff, vec3(0), 0).gb;
@@ -123,10 +175,12 @@ fn cloud_field_diffuse_toward(p: vec3<f32>, ray_dir: vec3<f32>) -> vec2<f32> {
     let u_far = cloud_field_diffuse_sample(p + ray_dir * eps, cell).r;
     let u_near = cloud_field_diffuse_sample(p - ray_dir * eps, cell).r;
     let g = CLOUD_MIE_MEAN_COS;
-    let sigma_p = (1.0 - g * g) * max(c.a, 1e-6);
+    // 1 / (3 D): the transport extinction (1 - g) sigma (cloud_field.wesl `diffusion_d`).
+    var sigma_p = (1.0 - g) * max(c.a, 1e-6);
+    @if(ATM_DBG_DIFF_OLD_EDDINGTON) { sigma_p = (1.0 - g * g) * max(c.a, 1e-6); }
     let du = (u_far - u_near) / (2.0 * eps);
-    // Flux-limited diffusion (Levermore & Pomraning 1981, ApJ 248): F = -(lambda(R) / sigma')
-    // grad U, R = |grad U| / (sigma' U), lambda = (coth R - 1/R) / R: 1/3 (Fick, D above) where
+    // Flux-limited diffusion (Levermore & Pomraning 1981, ApJ 248): F = -(lambda(R) / sigma_p)
+    // grad U, R = |grad U| / (sigma_p U), lambda = (coth R - 1/R) / R: 1/3 (Fick, D above) where
     // the field varies slowly, and |F| -> U (free streaming) where it varies within a mean free
     // path, as at the edge of the published volume (the extinction filtered toward clear cells;
     // with D alone, 15-60x fireflies in the hero, backlit and low-sun views). R from the
@@ -134,7 +188,7 @@ fn cloud_field_diffuse_toward(p: vec3<f32>, ray_dir: vec3<f32>) -> vec2<f32> {
     let r = abs(du) / (sigma_p * max(c.r, 1e-9));
     let r_safe = max(r, 1e-2);
     let lambda = select((1.0 / tanh(r_safe) - 1.0 / r_safe) / r_safe, 1.0 / 3.0 - r * r / 45.0, r < 1e-2);
-    // -3 g F.w with w = -ray_dir: + 3 g (lambda / sigma') dU/dt along the ray.
+    // -3 g F.w with w = -ray_dir: + 3 g (lambda / sigma_p) dU/dt along the ray.
     return vec2(max(c.r + 3.0 * g * lambda / sigma_p * du, 0.0), c.r);
 }
 /// Second exponential integral E2(x) = int_1^inf exp(-x t) / t^2 dt (the hemispheric escape of a
@@ -258,7 +312,9 @@ fn cloud_field_ambient_toward(p: vec3<f32>, ray_dir: vec3<f32>) -> vec4<f32> {
     let u_far = select(u, s_far.rgb / max(s_far.a, 1e-6), s_far.a > 0.0);
     let u_near = select(u, s_near.rgb / max(s_near.a, 1e-6), s_near.a > 0.0);
     let g = CLOUD_MIE_MEAN_COS;
-    let sigma_p = (1.0 - g * g) * max(c.a, 1e-6);
+    // 1 / (3 D): the transport extinction (1 - g) sigma (cloud_field.wesl `diffusion_d`).
+    var sigma_p = (1.0 - g) * max(c.a, 1e-6);
+    @if(ATM_DBG_DIFF_OLD_EDDINGTON) { sigma_p = (1.0 - g * g) * max(c.a, 1e-6); }
     let du = (u_far - u_near) / (2.0 * eps);
     let r = abs(du) / (sigma_p * max(u, vec3(1e-9)));
     let r_safe = max(r, vec3(1e-2));
@@ -271,26 +327,35 @@ fn cloud_field_ambient_toward(p: vec3<f32>, ray_dir: vec3<f32>) -> vec4<f32> {
 /// slab of optical depth tau_up + tau_down (the shader's multiple-scattering source is
 /// E M / (4 pi) per unit sigma_s). Delta-Eddington (Joseph, Wiscombe & Weinman 1976): forward
 /// peak g^2 left in the direct beam, scaled depths tau' = (1 - g^2) tau, scaled asymmetry
-/// g' = g / (1 + g); with U = 4 pi J_diff, U'' = -3 E (1 + g') exp(-tau'/mu0) and diffuse flux
-/// F = -U'/3 + g' mu0 E exp(-tau'/mu0), so U = A + B tau' + c exp(-tau'/mu0),
-/// c = -3 (1 + g') mu0^2, with A, B from Marshak boundaries (no diffuse light entering: U/4 + F/2
-/// = 0 at the top, U/4 - F/2 = 0 at the bottom). Against a slab Monte Carlo with the droplet phase
-/// function (.clouds-handoff/validation/sky/ms_vertical_slab.py), max(this, the escape series):
-/// 1.06-1.23 x the MC (5-95 %: 0.84-1.39) at optical depths 20-60 and sun cosines 0.3-1, where the
-/// series alone gives 0.00-1.0 (~0 on the shaded side); thin slabs (2-5) stay under (0.4-0.8).
+/// g' = g / (1 + g); with U = 4 pi J_diff the moments (cloud_field.wesl) are F' = E exp(-tau'/mu0)
+/// and U'/3 = -(1 - g') F + g' mu0 E exp(-tau'/mu0) (tau' downward, F the downward diffuse flux),
+/// so F = (-U'/3 + g' mu0 E exp(-tau'/mu0)) / (1 - g'), U'' = -3 E exp(-tau'/mu0), and
+/// U = A + B tau' + c exp(-tau'/mu0), c = -3 mu0^2, with A, B from Marshak boundaries (no diffuse
+/// light entering: U/4 + F/2 = 0 at the top, U/4 - F/2 = 0 at the bottom). With a = 1 / (1 - g')
+/// = 1 + g: A/4 - a B/6 = r1, A/4 + (T/4 + a/6) B = r2, det = T/16 + a/12. Matches a finite-volume
+/// solve to 1e-4 (scratchpad e3a14/slab_closed.py). bevy-e3a.15: the former
+/// U'' = -3 (1 + g') E exp(-tau'/mu0), F = -U'/3 + ... (a = 1, the (1 - g') of the first moment
+/// dropped; `ATM_DBG_DIFF_OLD_EDDINGTON`) gave 1.06-1.23 x a slab Monte Carlo's field
+/// (.clouds-handoff/validation/sky/ms_vertical_slab.py) as max(this, the escape series) at optical
+/// depths 20-60, where the series alone gives 0.00-1.0 (~0 on the shaded side).
 fn cloud_diffuse_sun(tau_up: f32, tau_down: f32, mu0: f32) -> f32 {
     let g = CLOUD_MIE_MEAN_COS;
     let s = 1.0 - g * g;
     let gs = g / (1.0 + g);
     let tp = max(tau_up, 0.0) * s;
     let t_total = (max(tau_up, 0.0) + max(tau_down, 0.0)) * s;
-    let c = -3.0 * (1.0 + gs) * mu0 * mu0;
+    var aa = 1.0 + g;
+    var c = -3.0 * mu0 * mu0;
+    @if(ATM_DBG_DIFF_OLD_EDDINGTON) {
+        aa = 1.0;
+        c = -3.0 * (1.0 + gs) * mu0 * mu0;
+    }
     let k = c / (3.0 * mu0) + gs * mu0;
     let e_t = exp(-t_total / mu0);
-    let r1 = -(0.25 * c + 0.5 * k);
-    let r2 = -(0.25 * c - 0.5 * k) * e_t;
-    let det = 0.0625 * t_total + 1.0 / 12.0;
-    let a = (r1 * (0.25 * t_total + 1.0 / 6.0) + r2 / 6.0) / det;
+    let r1 = -(0.25 * c + 0.5 * aa * k);
+    let r2 = -(0.25 * c - 0.5 * aa * k) * e_t;
+    let det = 0.0625 * t_total + aa / 12.0;
+    let a = (r1 * (0.25 * t_total + aa / 6.0) + r2 * aa / 6.0) / det;
     let b = 0.25 * (r2 - r1) / det;
     return max(a + b * tp + c * exp(-tp / mu0), 0.0);
 }
@@ -486,6 +551,30 @@ fn cloud_sample_lighting(
     let up = p / r_p;
     let esc_col = cloud_escape_and_column(p);
     var dbg = vec4(-1.0);
+    // View-leg forward scattering (bevy-e3a.17; `ATM_DBG_NO_VIEW_TMS` turns it off): the direct in-scatter below
+    // is composited with the unscaled view transmittance exp(-tau_view), which drops the light
+    // that, after its one wide scattering toward the camera, scatters again into the droplets'
+    // diffraction peak on the way out and keeps its direction: low orders the diffusion field's
+    // P1 radiance cannot carry (back-lit faces, rims). TMS (Nakajima & Tanaka 1988, JQSRT 40,
+    // "Algorithms for radiative intensity calculations in moderately thick atmospheres using a
+    // truncation approximation"): the single-scatter term of the delta-scaled problem with the
+    // exact phase function, i.e. the view leg's transmittance exp(-(1 - f) tau_view): the direct
+    // terms gain exp(f tau_view). f = the phase fit's narrow (diffraction) lobe, the HG weight
+    // 1 - w_D = 0.502 (Jendersie & d'Eon 2023; Potter 1970, JAS 27, truncates the diffraction
+    // peak; for droplets it holds half the extinction, van de Hulst's extinction paradox), not
+    // the solve's f = g^2 = 0.77: the Draine lobe's deflections (~20-30 deg) do not keep the
+    // direction. Offline (scratchpad e3a17): homogeneous boxes (tau 5-150) vs Monte Carlo, the
+    // back-lit face's radiance (scattering angle 35 / 15 deg) 0.44-0.82 -> 0.71-0.92 / 0.59-0.77 ->
+    // 0.94-1.00 x MC (g^2: 1.09-1.27 / 1.34-1.87), side +0.01-0.05, front +0.01-0.19 (where the
+    // diffusion term already overshoots); IPRT C2 cube vs MYSTIC, 9 views: 0.852 -> 0.993 (scattering angle 20 deg: 0.79 -> 1.14). tau_view stops at
+    // the march's cut (transmittance 0.01, tau 4.6), so no factor exceeds e^2.3. Hero vs the
+    // path-traced reference, sun 35 deg: back-lit (az 0) lit class 0.68 -> 0.90, cloud 0.73 -> 0.89;
+    // front-lit (az 180) unchanged (lit 0.94); f = g^2: 1.12 / 1.07 (overshoot). Cost: one exp per
+    // lit sample. On by default (offline, thin boxes' back face at 35 deg is still 0.72-0.78 x MC:
+    // improved from 0.44, not closed).
+    var view_tms = 1.0;
+    @if(!ATM_DBG_NO_VIEW_TMS) { view_tms = exp((1.0 - CLOUD_MIE_W_D) * tau_view); }
+    @if(ATM_DBG_VIEW_TMS_G2) { view_tms = min(exp(CLOUD_MIE_MEAN_COS * CLOUD_MIE_MEAN_COS * tau_view), 100.0); }
 
     var direct_sum = vec3(0.0);
     for (var light_i: u32 = 0u; light_i < lights.n_directional_lights; light_i++) {
@@ -561,9 +650,19 @@ fn cloud_sample_lighting(
             var uvw_grid = vec3(0.0);
             var cell_grid = vec2(0.0);
             var jitter_grid = vec3(0.0);
+            // CLOUD_VOXEL_SUN_OD: the grid point lies in the voxel cloud's box (its uvw), where
+            // the box's own sun optical-depth volume is read first (`voxel_sun_od_read`).
+            var uvw_box = vec3(-1.0);
             @if(CLOUD_SUN_OD_GRID) {
                 let hz = (cloud_layer.cloud_layer_end - cloud_layer.cloud_layer_start) / f32(CLOUD_SUN_OD_RES_Z);
-                let ds_vox = cloud_sun_od_step_m(mu_light, cloud_sun_od_voxel_m(), hz);
+                var ds_vox = cloud_sun_od_step_m(mu_light, cloud_sun_od_voxel_m(), hz);
+                // A sample in the voxel cloud's box jitters its grid point over one cell of the
+                // box volume (the lattice it reads) instead of one global grid voxel.
+                @if(CLOUD_VOXEL_SUN_OD) {
+                    if (light_i == 0u && voxel_cloud_uvw(p).x >= 0.0) {
+                        ds_vox = voxel_sun_od_step_m(voxel_sun_od_dir_uvw(l), vec3<f32>(textureDimensions(cloud_voxel_sun_od)));
+                    }
+                }
                 let xi_g = fract(xi + f32(LIGHT_GRID_LOCAL_TAPS) * GOLDEN_RATIO_FRAC);
                 // The read's displacement within the voxel (`cloud_sun_od_read`): the lit
                 // sample's phase spread over three axes by the R2 sequence (Roberts 2018, "The
@@ -577,6 +676,29 @@ fn cloud_sample_lighting(
                 uvw_grid = cloud_field_uvw(p_grid, cell_grid);
                 use_grid = light_i == 0u && all(uvw_grid.xy >= vec2(0.0)) && all(uvw_grid.xy <= vec2(1.0));
                 @if(ATM_DBG_LIGHT_BRUTE) { use_grid = false; }
+                // Inside a voxel cloud whose voxels are finer than half a grid voxel (~47 m: the
+                // parkouring cloud below ~6x), the grid cannot resolve its self-shadow: each grid
+                // voxel spans many of the cloud's billows (read nearest, carried first order) and
+                // its oracle, point-sampled every 187 m, misses lobes between its lattice points,
+                // which leaks light. Such samples keep the full tap march instead (taps to ~2.8 km
+                // and the long tap), as `CLOUD_SUN_OD_GRID=0` does everywhere. Interim, until a
+                // sun optical-depth volume fitted to the voxel cloud's box replaces it.
+                // `CLOUD_VOXEL_SUN_OD=0` or `ATM_DBG_VOXEL_TAPS` keeps this path for comparison.
+                @if(!ATM_DBG_GRID_IN_VOXEL && !CLOUD_VOXEL_SUN_OD) {
+                if (use_grid && voxel_cloud_uvw(p).x >= 0.0
+                    && voxel_cloud_voxel_m() < 0.5 * cloud_sun_od_voxel_m()) {
+                    use_grid = false;
+                }
+                }
+                @if(CLOUD_VOXEL_SUN_OD) {
+                    if (light_i == 0u) {
+                        uvw_box = voxel_cloud_uvw(p_grid);
+                    }
+                    @if(ATM_DBG_LIGHT_BRUTE) { uvw_box = vec3(-1.0); }
+                    // The box volume replaces the taps inside the box wherever the global grid
+                    // would have, and also off the field (the box is read in its own frame).
+                    use_grid = use_grid || uvw_box.x >= 0.0;
+                }
                 if (use_grid) {
                     n_taps = LIGHT_GRID_LOCAL_TAPS;
                 }
@@ -611,14 +733,29 @@ fn cloud_sample_lighting(
             if (use_grid) {
                 @if(CLOUD_SUN_OD_GRID) {
                     p_exit = p_grid;
+                    var beyond_box = false;
+                    // In the voxel cloud's box: its own volume to the box's exit, then the global
+                    // grid from there (its voxels count only what lies beyond the box), as the
+                    // box is the NVDF's exclusive domain.
+                    @if(CLOUD_VOXEL_SUN_OD) {
+                        if (uvw_box.x >= 0.0) {
+                            var b = voxel_sun_od_read(uvw_box, l, jitter_grid);
+                            @if(ATM_DBG_SUN_OD_GRID_ZERO) { b = vec2(0.0, b.y); }
+                            light_od += b.x;
+                            p_exit = p_grid + l * b.y;
+                            uvw_grid = cloud_field_uvw(p_exit, cell_grid);
+                            beyond_box = true;
+                        }
+                    }
                     // Within the layer: the grid; a grid point already above the layer top (or
                     // below its base, the sun under the horizon) has left the shell, as the
                     // grid's own march would have at once: nothing more to add.
-                    if (uvw_grid.z >= 0.0 && uvw_grid.z <= 1.0) {
-                        var g = cloud_sun_od_read(p_grid, l, mu_light, uvw_grid, cell_grid, jitter_grid);
+                    if (uvw_grid.z >= 0.0 && uvw_grid.z <= 1.0 && all(uvw_grid.xy >= vec2(0.0))
+                        && all(uvw_grid.xy <= vec2(1.0))) {
+                        var g = cloud_sun_od_read(p_exit, l, mu_light, uvw_grid, cell_grid, jitter_grid, beyond_box);
                         @if(ATM_DBG_SUN_OD_GRID_ZERO) { g = vec2(0.0, g.y); }
                         light_od += g.x;
-                        p_exit = p_grid + l * g.y;
+                        p_exit = p_exit + l * g.y;
                     }
                 }
             }
@@ -654,7 +791,7 @@ fn cloud_sample_lighting(
         //  - F_ms = f_ms / (1 - f_ms), f_ms = albedo (1 - P_esc): Hillaire 2020's transfer
         //    series with the escape probability on the reduced optical depth (cloud field).
         // vs MC (validation/sky/ms_models_vs_mc.py, tau <= 5): median error -29..+25 %.
-        var direct = t_local * t_far * cloud_phase(cos_theta);
+        var direct = t_local * t_far * cloud_phase(cos_theta) * view_tms;
         @if(!CLOUD_TERM_S1) {
             let tau_sun = light_optical_depth - log(max(t_far, 1e-6));
             let albedo = sigma_s_unit / max(sigma_t_unit, 1e-9);
@@ -718,7 +855,7 @@ fn cloud_sample_lighting(
                 @if(!ATM_DBG_NO_FWD_BEAM) {
                     if (u_diff.y + beam_fwd > ms_vol) {
                         ms_vol = u_diff.x;
-                        direct += beam_fwd * cloud_phase(cos_theta);
+                        direct += beam_fwd * cloud_phase(cos_theta) * view_tms;
                     }
                 }
                 @if(ATM_DBG_NO_FWD_BEAM) { ms_vol = max(ms_vol, u_diff.x); }

@@ -98,7 +98,8 @@ impl RenderAsset for GpuScatteringMedium {
                     let f = term.falloff.sample(falloff);
                     let mut v = (term.scattering * f).extend(0.0);
                     if let PhaseFunction::Mie { asymmetry } = term.phase {
-                        let mean_s = (term.scattering.x + term.scattering.y + term.scattering.z) / 3.0;
+                        let mean_s =
+                            (term.scattering.x + term.scattering.y + term.scattering.z) / 3.0;
                         v.w = asymmetry * mean_s * f;
                     }
                     v

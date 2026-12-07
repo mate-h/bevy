@@ -33,15 +33,21 @@ struct GpuCloudLayers {
     coverage: f32,
     shape_noise_scale: f32,
     weather_window_origin: vec2<f32>,
+    // Weather-map coverage remap and the scheme's edge shell (mod.rs GpuCloudLayers): read by the
+    // generators (`fbm_noise_3d.wesl`, `cloud_noise_quantiles.wesl`), not here.
+    weather_coverage_edges: vec2<f32>,
+    weather_coverage_levels: vec2<f32>,
+    cloud_edge_shell: f32,
     droplet_number: f32,
     droplet_number_max: f32,
     // Thin layers (ThinCloudLayer, mod.rs GpuCloudLayers), lowest mid level first.
     thin_count: u32,
     thin: array<GpuThinCloudLayer, 4>,
-    // Voxel cloud (mod.rs VoxelCloud): atmosphere space to its texture coordinates, and 1 when
-    // one is rendered.
+    // Voxel cloud (mod.rs VoxelCloud): atmosphere space to its texture coordinates, 1 when
+    // one is rendered, and its density multiplier (`VoxelCloud::density`).
     voxel_uvw_from_atmosphere: mat4x4<f32>,
     voxel_enabled: u32,
+    voxel_density: f32,
 }
 
 /// One thin (ice) layer (mod.rs GpuThinCloudLayer).
@@ -401,7 +407,12 @@ fn cloud_vertical_profile(h: f32, coverage: f32, cloud_type: f32) -> vec2<f32> {
 /// Mip offset of the detail noise relative to the shape noise (footprint LOD, see
 /// sample_cumulus_shape_lod). Must match `fbm_noise.rs`.
 fn cloud_detail_mip_offset() -> f32 {
-    let detail_texel = max(cloud_layer.detail_noise_scale, 1.0) / 128.0;
+    return detail_tile_mip_offset(cloud_layer.detail_noise_scale);
+}
+
+/// `cloud_detail_mip_offset` for the detail noise tiled every `tile` metres.
+fn detail_tile_mip_offset(tile: f32) -> f32 {
+    let detail_texel = max(tile, 1.0) / 128.0;
     return max(log2(4000.0 * 2.2e-3 / detail_texel), 0.0);
 }
 
@@ -479,7 +490,7 @@ fn normal_cdf(x: f32) -> f32 {
 /// d = (mu - t) / sigma, applied to the liquid water min(Y - t, c)+ / c: linear in the excess over
 /// a mixed shell of depth c, flat in the core, as aircraft composites of cumulus show (Wang,
 /// Geerts & French 2009: liquid water flat in the interior, dropping within ~10 % of the radius
-/// of the edge; `cloud_noise_quantiles.wesl` CLOUD_EDGE_SHELL). Near the camera sigma -> 0 and the excess is the resolved Y - t; far away
+/// of the edge; `VolumetricCloudLayer::cloud_edge_shell`). Near the camera sigma -> 0 and the excess is the resolved Y - t; far away
 /// the mean liquid water of the unresolved bubbles is kept (the footprint mean of the true
 /// excess within a few percent at 400 m footprints, against -15 % for thresholding the filtered
 /// field: .clouds-handoff noise study). Returns the liquid water over its in-cloud mean at cloud
@@ -670,9 +681,13 @@ struct CloudColumn {
     voxel: bool,
 }
 
-/// Tile of the detail noise inside the voxel cloud: Nubis Cubed's voxel sampler reads the noise
-/// at position * 0.01 (Guerrilla's VoxelCloudSampler), a 100 m tile for clouds of ~8 m voxels.
+/// Tile of the detail noise inside the voxel cloud for the pack's 8 m voxels: Nubis Cubed's voxel
+/// sampler reads the noise at position * 0.01 (Guerrilla's VoxelCloudSampler), a 100 m tile.
+/// `voxel_detail_noise` scales it with the box's voxels.
 const VOXEL_DETAIL_TILE_M: f32 = 100.0;
+/// Weight of the fixed 100 m tile's fetch in a box of voxels over 4x the pack's
+/// (`voxel_detail_noise`).
+const VOXEL_DETAIL_FINE_WEIGHT: f32 = 0.5;
 
 /// The voxel cloud's texture coordinates of an atmosphere-space point inside its box, or
 /// `vec3(-1.0)` outside it or without a voxel cloud. The box is fixed in the world (the wind moves
@@ -715,21 +730,48 @@ fn voxel_cloud_near(world_pos: vec3<f32>, footprint: f32) -> bool {
 // The NVDF's signed distance (A channel): the Nubis Voxel Clouds Pack stores the field data's
 // "signed distance field from the range -256 to 4096 but ranged to 0-1" (pack NVDFs/Readme.txt;
 // Nubis Cubed, Advances 2023, "Field Data NVDF ... -256 m to 4096 m"), in metres of the pack's
-// 4 km / 512 voxel domain (`VoxelCloud::NUBIS_PACK_VOXEL_SIZE`). `tools/nvdf_to_ktx2.py` keeps
-// the pack's 8-bit code as is (R8G8B8A8_UNORM, no BC1 trick), so the decode is
-// code * (4096 + 256) - 256, and the code's step is one `NVDF_SDF_QUANTUM_M` = 4352 / 255 m
-// (17.07 m, more than two 7.8 m voxels).
+// 8 m voxels (`VoxelCloud::NUBIS_PACK_VOXEL_SIZE`, its VDBs' transform). The decode is
+// code * (4096 + 256) - 256 for either of `tools/nvdf_to_ktx2.py`'s formats: R16G16B16A16_UNORM
+// from the pack's VDBs (the float level set `sdf`, 0.066 m steps), R8G8B8A8_UNORM from its TGAs
+// (the 8-bit code, 17 m steps, no BC1 trick).
 const NVDF_SDF_MIN_M: f32 = -256.0;
 const NVDF_SDF_MAX_M: f32 = 4096.0;
-const NVDF_SDF_QUANTUM_M: f32 = (NVDF_SDF_MAX_M - NVDF_SDF_MIN_M) / 255.0;
-const NVDF_PACK_VOXEL_M: f32 = 4000.0 / 512.0;
+const NVDF_PACK_VOXEL_M: f32 = 8.0;
+// The pack's signed distance is not zero where the dimensional profile ends: the VDBs' level set
+// has its zero inside a fringe of small profiles. With the trilinear filter, the profile is > 0
+// where the interpolated distance reaches (measured over sub-voxel points of both example clouds'
+// VDBs): parkouring 28 m (> 0.002: 11 m; > 0.01: 1 m), stormbird 94 m (> 0.002: 36 m; > 0.01:
+// 23 m; > 0.1: 12 m). The leap stops `NVDF_SDF_MARGIN_M` short of the zero, in the pack's metres
+// (scaled with the box's voxels, as the distance): 1.5 voxels, past the parkouring cloud's
+// profiles > 0.002 and the stormbird's > 0.1. One voxel (8 m) visibly clipped rim pixels in the
+// leap's A/B (`ATM_DBG_NO_NVDF_SKIP`) at 1x; 12 m matches the A/B of the TGAs' field with its
+// one 8-bit step (17 m +- 8.5 m of rounding, not scaled with the box) of margin.
+const NVDF_SDF_MARGIN_M: f32 = 12.0;
 /// `voxel_cloud_sdf` outside the voxel cloud's box or without a voxel cloud: the NVDF knows
 /// nothing there (the box is cropped to the cloud plus a margin).
 const VOXEL_SDF_UNKNOWN: f32 = 1e9;
 
+/// The voxel cloud box's extent in metres along each texture axis: 1 / |d uvw_i / d p|
+/// (`voxel_cloud_near`), the transform's scale included.
+fn voxel_cloud_extent_m() -> vec3<f32> {
+    let m = cloud_layer.voxel_uvw_from_atmosphere;
+    return 1.0 / vec3(
+        length(vec3(m[0].x, m[1].x, m[2].x)),
+        length(vec3(m[0].y, m[1].y, m[2].y)),
+        length(vec3(m[0].z, m[1].z, m[2].z)),
+    );
+}
+
+/// The voxel cloud's smallest voxel edge in metres (its texture's voxels over the scaled box).
+fn voxel_cloud_voxel_m() -> f32 {
+    let voxel_m = voxel_cloud_extent_m() / vec3<f32>(textureDimensions(voxel_cloud_data, 0));
+    return min(min(voxel_m.x, voxel_m.y), voxel_m.z);
+}
+
 /// Signed distance (m, negative inside the cloud) to the voxel cloud from its NVDF, at an
-/// atmosphere-space point inside its box; `VOXEL_SDF_UNKNOWN` outside. The pack's metres are
-/// scaled to the world by the box's voxel size over the pack's (the smallest axis of a
+/// atmosphere-space point inside its box, less `NVDF_SDF_MARGIN_M`: a distance the march can leap
+/// without passing the cloud's (profile > 0) fringe; `VOXEL_SDF_UNKNOWN` outside. The pack's metres
+/// are scaled to the world by the box's voxel size over the pack's (the smallest axis of a
 /// non-uniform scale, a lower bound of the distance). Positive distances are capped by the
 /// distance to the box's side: the field is a distance to this cloud only, and the sky's clouds
 /// beyond the box are the coarse SDF's (`cloud_distance`). Nubis Cubed GetVoxelCloudDistance.
@@ -743,19 +785,37 @@ fn voxel_cloud_sdf(world_pos: vec3<f32>) -> f32 {
         return VOXEL_SDF_UNKNOWN;
     }
     let code = voxel_cloud_at(uvw).a;
-    let sdf_pack_m = code * (NVDF_SDF_MAX_M - NVDF_SDF_MIN_M) + NVDF_SDF_MIN_M;
-    // Box extent in metres along each texture axis: 1 / |d uvw_i / d p| (`voxel_cloud_near`).
-    let extent_m = 1.0 / vec3(
-        length(vec3(m[0].x, m[1].x, m[2].x)),
-        length(vec3(m[0].y, m[1].y, m[2].y)),
-        length(vec3(m[0].z, m[1].z, m[2].z)),
-    );
-    let voxel_m = extent_m / vec3<f32>(textureDimensions(voxel_cloud_data, 0));
-    let scale = min(min(voxel_m.x, voxel_m.y), voxel_m.z) / NVDF_PACK_VOXEL_M;
+    let sdf_pack_m = code * (NVDF_SDF_MAX_M - NVDF_SDF_MIN_M) + NVDF_SDF_MIN_M - NVDF_SDF_MARGIN_M;
+    let extent_m = voxel_cloud_extent_m();
+    let scale = voxel_cloud_voxel_m() / NVDF_PACK_VOXEL_M;
     let sdf_m = sdf_pack_m * scale;
     let border = min(min(min(uvw.x, 1.0 - uvw.x) * extent_m.x, min(uvw.y, 1.0 - uvw.y) * extent_m.y),
         min(uvw.z, 1.0 - uvw.z) * extent_m.z);
     return select(sdf_m, min(sdf_m, border), sdf_m > 0.0);
+}
+
+/// Detail noise inside the voxel cloud (`cloud_shape_from_column`), following the box's voxel size.
+/// Nubis Cubed tiles it at VOXEL_DETAIL_TILE_M for the pack's 8 m voxels: the noise's dominant
+/// 25-100 m wavelengths span 3-12 voxels, so the value erosion moves the trilinear profile's
+/// surface by several voxels and hides the lattice. A box scaled up keeps that ratio: the octave is
+/// tiled at VOXEL_DETAIL_TILE_M times the voxel size over the pack's (1x unchanged). At 8x (64 m
+/// voxels) the fixed tile's noise spans 0.4-1.6 voxels: it no longer hides the lattice, and the
+/// sharpening power (0.3-0.6) turns the voxels' trilinear ramps into cliffs. The scaled octave
+/// alone leaves such a box without its finer billows, so above 2x the pack's voxel the same texture
+/// is fetched again at the fixed 100 m tile (its 7-50 m band) and blended in, the blend weight
+/// ramping from 0 at 2x to VOXEL_DETAIL_FINE_WEIGHT at 4x. Each fetch's LOD follows its tile
+/// (`detail_tile_mip_offset`). The second fetch's branch is uniform (the box's voxel size).
+fn voxel_detail_noise(sample_pos: vec3<f32>, h: f32, mip: f32) -> vec4<f32> {
+    let scale = voxel_cloud_voxel_m() / NVDF_PACK_VOXEL_M;
+    let tile = VOXEL_DETAIL_TILE_M * scale;
+    var n = sample_detail_noise_tile(sample_pos, h, tile, mip + detail_tile_mip_offset(tile));
+    let fine = saturate(log2(scale) - 1.0) * VOXEL_DETAIL_FINE_WEIGHT;
+    if (fine > 0.0) {
+        let n_fine = sample_detail_noise_tile(sample_pos, h, VOXEL_DETAIL_TILE_M,
+            mip + detail_tile_mip_offset(VOXEL_DETAIL_TILE_M));
+        n = mix(n, n_fine, fine);
+    }
+    return n;
 }
 
 fn cloud_column_at(r: f32, world_pos: vec3<f32>) -> CloudColumn {
@@ -769,10 +829,17 @@ fn cloud_column_at(r: f32, world_pos: vec3<f32>) -> CloudColumn {
     // and its signed distance (`voxel_cloud_sdf`) is the distance to the only cloud in it, so the
     // march can leap through its empty space by that distance (clouds_raymarch.wesl). Sky clouds
     // used to fill the box's empty voxels, where the leap would have skipped them.
+    // The voxel cloud's density multiplier (`VoxelCloud::density`) is the column's liquid-water
+    // factor (`vertical.y`): the coarse bound and the fine density both end in a linear factor of
+    // it, so every reader of the voxel cloud's density (view march, light taps, shadow map, cloud
+    // field, the box's sun optical-depth volume) scales by it alike. It scales the extinction
+    // only: the dimensional profile, and so the empty-space tests' zero and the NVDF's signed
+    // distance (`voxel_cloud_sdf`), are unchanged.
     let uvw = voxel_cloud_uvw(world_pos);
     if (uvw.x >= 0.0) {
         let voxel = voxel_cloud_at(uvw);
-        return CloudColumn(sample_pos, h, vec4(1.0, voxel.y, voxel.z, 1.0), vec2(voxel.x, 1.0), true);
+        return CloudColumn(sample_pos, h, vec4(1.0, voxel.y, voxel.z, 1.0),
+            vec2(voxel.x, cloud_layer.voxel_density), true);
     }
     // Nubis detail type (0 wispy, 1 billowy) and density scale: authored weather fields; with
     // the physical profiles the air mass and droplet number of the physical channels.
@@ -816,10 +883,9 @@ fn cloud_shape_from_column(c: CloudColumn, mip: f32) -> f32 {
     var n: vec4<f32>;
     if (c.voxel) {
         // Voxel cloud: the modeled dimensional profile as is, detail noise at Nubis's voxel tile
-        // (footprint LOD as below, for a VOXEL_DETAIL_TILE_M / 128 texel).
+        // scaled with the box's voxels (`voxel_detail_noise`; footprint LOD as below).
         profile = base_profile;
-        let voxel_mip_offset = max(log2(4000.0 * 2.2e-3 * 128.0 / VOXEL_DETAIL_TILE_M), 0.0);
-        n = sample_detail_noise_tile(sample_pos, h, VOXEL_DETAIL_TILE_M, mip + voxel_mip_offset);
+        n = voxel_detail_noise(sample_pos, h, mip);
     } else {
         // Large-scale shape from the 2022 noise (low-frequency Perlin-Worley eroded by Worley
         // fBm, HZD15: fbm = 0.625 lo + 0.25 med + 0.125 hi, remap(pw, fbm - 1, 1, 0, 1)),
@@ -1040,6 +1106,19 @@ fn get_cloud_medium_density_lod(r: f32, world_pos: vec3<f32>, mip: f32) -> f32 {
         return get_cloud_medium_density(r, world_pos);
     }
     return sample_cumulus_shape_lod(r, world_pos, mip) * cloud_layer.cloud_density;
+}
+
+/// Mean view optical depth, into a view step of optical depth `x`, at which the step's
+/// in-scattered light originates: the scattering-weighted mean int_0^x tau e^-tau / int_0^x e^-tau
+/// = 1 - x / (e^x - 1) (constant density over the step). x / 2 for an optically thin step (the
+/// midpoint), 1 for an opaque one: the light seen from an opaque step comes from its first unit
+/// of optical depth however long the step is, so the view half of the local escape estimate does
+/// not grow with the march step (bevy-20n.13).
+fn cloud_step_scatter_od(x: f32) -> f32 {
+    if (x < 1e-2) {
+        return x * (0.5 - x / 12.0);
+    }
+    return 1.0 - x / (exp(min(x, 80.0)) - 1.0);
 }
 
 fn cloud_mip_from_distance(dist_m: f32) -> f32 {

@@ -40,22 +40,21 @@
 //! [Unreal Engine Implementation]: https://github.com/sebh/UnrealEngineSkyAtmosphere
 
 mod cloud_profile;
-mod environment;
-pub mod fbm_noise;
 mod debug_dump;
 pub mod debug_view;
+pub mod detail_noise;
+mod environment;
+pub mod fbm_noise;
 mod gpu_timing;
 mod node;
 pub mod perlin_worley_noise;
-pub mod detail_noise;
 pub mod resources;
-pub mod weather;
-mod voxel_cloud;
 pub mod volumetrics;
+mod voxel_cloud;
+pub mod weather;
 
 use bevy_app::{App, Plugin, Update};
 use bevy_asset::{embedded_asset, AssetId, Handle};
-use bevy_image::Image;
 use bevy_camera::{Camera3d, Hdr};
 use bevy_core_pipeline::{
     core_3d::{main_opaque_pass_3d, main_transparent_pass_3d},
@@ -68,11 +67,12 @@ use bevy_ecs::{
     schedule::IntoScheduleConfigs,
     system::{Commands, Query, Res, ResMut},
 };
+use bevy_image::Image;
 use bevy_light::{atmosphere::ScatteringMedium, Atmosphere};
 use bevy_math::{Mat4, Quat, UVec2, UVec3, Vec2, Vec3};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
-    extract_component::{ExtractComponentPlugin, UniformComponentPlugin},
+    extract_component::{ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin},
     render_resource::{DownlevelFlags, ShaderType, SpecializedRenderPipelines},
     renderer::RenderDevice,
     sync_component::{SyncComponent, SyncComponentPlugin},
@@ -88,6 +88,19 @@ use bevy_time::Time;
 use bevy_transform::components::GlobalTransform;
 
 use bevy_shader::load_shader_library;
+pub use cloud_profile::{
+    physical_profile_bounds, CloudProfiles, CLOUD_PROFILE_HEIGHT_RES, CLOUD_PROFILE_RANGE_M,
+    CLOUD_PROFILE_TYPE_RES,
+};
+pub use debug_view::{
+    AtmosphereDebugPanel, AtmosphereDebugSource, AtmosphereDebugView, AtmosphereDebugViewPlugin,
+    DebugChannels, DebugDecode, DebugMapping,
+};
+use detail_noise::{
+    generate_detail_noise_once, init_detail_noise_params_buffer, init_detail_noise_texture,
+    prepare_detail_noise_bind_group, DetailNoiseBindGroupLayout, DetailNoiseGenerated,
+    DetailNoisePipeline,
+};
 use environment::{
     atmosphere_environment, init_atmosphere_probe_layout, init_atmosphere_probe_pipeline,
     on_insert_atmosphere_environment_map_light, on_remove_atmosphere_environment_map_light,
@@ -98,27 +111,11 @@ use fbm_noise::{
     generate_fbm_noise_once, init_fbm_noise_params_buffer, init_fbm_noise_texture,
     prepare_fbm_noise_bind_group, FbmNoiseBindGroupLayout, FbmNoisePipeline, NoiseGenerated,
 };
-pub use cloud_profile::{
-    physical_profile_bounds, CloudProfiles, CLOUD_PROFILE_HEIGHT_RES, CLOUD_PROFILE_RANGE_M,
-    CLOUD_PROFILE_TYPE_RES,
-};
-pub use weather::{CloudBlend, CloudInfluence, CloudInfluenceShape, CloudInfluenceValues};
-pub use voxel_cloud::VoxelCloud;
-pub use volumetrics::VolumetricsSettings;
-pub use debug_view::{
-    AtmosphereDebugPanel, AtmosphereDebugSource, AtmosphereDebugView, AtmosphereDebugViewPlugin,
-    DebugChannels, DebugDecode, DebugMapping,
-};
 use node::{atmosphere_luts, render_sky};
 use perlin_worley_noise::{
     generate_perlin_worley_noise_once, init_perlin_worley_noise_params_buffer,
     init_perlin_worley_noise_texture, prepare_perlin_worley_noise_bind_group,
     PerlinWorleyNoiseBindGroupLayout, PerlinWorleyNoiseGenerated, PerlinWorleyNoisePipeline,
-};
-use detail_noise::{
-    generate_detail_noise_once, init_detail_noise_params_buffer, init_detail_noise_texture,
-    prepare_detail_noise_bind_group, DetailNoiseBindGroupLayout, DetailNoiseGenerated,
-    DetailNoisePipeline,
 };
 use perlin_worley_noise::{NoiseMipDownsampleBindGroupLayout, NoiseMipDownsamplePipeline};
 use resources::{
@@ -126,15 +123,17 @@ use resources::{
     AtmosphereTransforms, GpuAtmosphere, RenderSkyBindGroupLayouts,
 };
 use tracing::warn;
+pub use volumetrics::VolumetricsSettings;
+pub use voxel_cloud::VoxelCloud;
+pub use weather::{CloudBlend, CloudInfluence, CloudInfluenceShape, CloudInfluenceValues};
 
 use crate::resources::prepare_atmosphere_buffers;
 
 use self::resources::{
     prepare_atmosphere_bind_groups, prepare_atmosphere_textures,
-    prepare_cloud_shadow_temporal_params, prepare_clouds_temporal_params, AtmosphereBindGroupLayouts, AtmosphereBindGroups,
-    AtmosphereLutPipelines, AtmosphereTextures, AtmosphereTransformsOffset,
-    CloudNoiseSampler,
-    RenderSkyPipelineId,
+    prepare_cloud_shadow_temporal_params, prepare_clouds_temporal_params,
+    AtmosphereBindGroupLayouts, AtmosphereBindGroups, AtmosphereLutPipelines, AtmosphereTextures,
+    AtmosphereTransformsOffset, CloudNoiseSampler, RenderSkyPipelineId,
 };
 
 #[doc(hidden)]
@@ -149,6 +148,7 @@ impl Plugin for AtmospherePlugin {
         load_shader_library!(app, "shadows.wesl");
         load_shader_library!(app, "clouds.wesl");
         load_shader_library!(app, "cloud_lighting.wesl");
+        load_shader_library!(app, "voxel_sun_od.wesl");
         load_shader_library!(app, "froxel_lookup.wesl");
         load_shader_library!(app, "froxels.wesl");
 
@@ -176,6 +176,7 @@ impl Plugin for AtmospherePlugin {
         app.add_plugins((
             ExtractComponentPlugin::<AtmosphereEnvironmentMap>::default(),
             ExtractComponentPlugin::<VolumetricsSettings>::default(),
+            ExtractComponentPlugin::<CloudIsolation>::default(),
             SyncComponentPlugin::<AtmosphereSettings>::default(),
             UniformComponentPlugin::<GpuAtmosphere>::default(),
             UniformComponentPlugin::<GpuAtmosphereSettings>::default(),
@@ -184,7 +185,10 @@ impl Plugin for AtmospherePlugin {
         .add_observer(on_insert_atmosphere_environment_map_light)
         .add_observer(on_remove_atmosphere_environment_map_light)
         .init_resource::<CloudTimeScale>()
-        .add_systems(Update, (advance_cloud_wind, apply_volumetric_cloud_settings));
+        .add_systems(
+            Update,
+            (advance_cloud_wind, apply_volumetric_cloud_settings),
+        );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
@@ -268,7 +272,10 @@ impl Plugin for AtmospherePlugin {
             // panicked on the missing resource instead of falling back).
             .add_systems(
                 ExtractSchedule,
-                (extract_cloud_weather_regen, fbm_noise::extract_cloud_profiles),
+                (
+                    extract_cloud_weather_regen,
+                    fbm_noise::extract_cloud_profiles,
+                ),
             )
             .add_systems(
                 RenderStartup,
@@ -309,7 +316,10 @@ impl Plugin for AtmospherePlugin {
                     )
                         .in_set(RenderSystems::PrepareBindGroups)
                         .before(prepare_atmosphere_bind_groups),
-                    (prepare_clouds_temporal_params, resources::prepare_cloud_reference_accumulators)
+                    (
+                        prepare_clouds_temporal_params,
+                        resources::prepare_cloud_reference_accumulators,
+                    )
                         .in_set(RenderSystems::PrepareBindGroups)
                         .before(prepare_atmosphere_bind_groups),
                     prepare_atmosphere_bind_groups.in_set(RenderSystems::PrepareBindGroups),
@@ -384,10 +394,9 @@ pub fn extract_atmosphere(
         bevy_log::warn_once!("several VoxelClouds exist; only the first is rendered");
     }
     // Its box needs the texture's size: rendered once the texture has loaded.
-    let voxel = voxel_clouds
-        .iter()
-        .next()
-        .and_then(|(cloud, transform)| Some((cloud, transform, cloud.size(images.get(&cloud.data)?))));
+    let voxel = voxel_clouds.iter().next().and_then(|(cloud, transform)| {
+        Some((cloud, transform, cloud.size(images.get(&cloud.data)?)))
+    });
     let voxel_image = voxel.map(|(cloud, ..)| cloud.data.id());
     if extracted_voxel_cloud.image != voxel_image {
         extracted_voxel_cloud.image = voxel_image;
@@ -478,11 +487,13 @@ pub fn extract_atmosphere(
                 layers.voxel_uvw_from_atmosphere =
                     voxel_cloud::uvw_from_atmosphere(cloud, transform, size, atmosphere_to_world);
                 layers.voxel_enabled = 1;
+                layers.voxel_density = cloud.density.max(0.0);
             }
             gpu_settings.cloud_shadow_anchor_max_radius = layers.cloud_layer_end;
             // The thin layers' shadow (the map's alpha) applies below the lowest mid level.
-            gpu_settings.cloud_thin_shadow_max_radius =
-                layers.lowest_thin().map_or(0.0, GpuThinCloudLayer::mid_radius);
+            gpu_settings.cloud_thin_shadow_max_radius = layers
+                .lowest_thin()
+                .map_or(0.0, GpuThinCloudLayer::mid_radius);
             commands.entity(render_entity).insert(layers);
         }
         // The map's centre: re-snapped after the camera moves 1/16 of the map's half extent
@@ -508,8 +519,14 @@ pub fn extract_atmosphere(
 /// the camera in the map's frame (advected by the layer's offset, rotated 30 degrees as
 /// `clouds.wesl` sample_weather), in texels of the 512^2 map, minus half the window, floored.
 fn weather_window_origin(camera: Vec3, layers: &GpuCloudLayers) -> Vec2 {
-    let q = Vec2::new(camera.x - layers.noise_offset.x, camera.z - layers.noise_offset.z);
-    let rotated = Vec2::new(0.866_025_4 * q.x + 0.5 * q.y, -0.5 * q.x + 0.866_025_4 * q.y);
+    let q = Vec2::new(
+        camera.x - layers.noise_offset.x,
+        camera.z - layers.noise_offset.z,
+    );
+    let rotated = Vec2::new(
+        0.866_025_4 * q.x + 0.5 * q.y,
+        -0.5 * q.x + 0.866_025_4 * q.y,
+    );
     let texels = fbm_noise::NoiseTextureSize::default().size.as_vec2();
     let uv = rotated / layers.noise_scale.max(1.0);
     (uv * texels).floor() - Vec2::splat((resources::WEATHER_WINDOW_SIZE / 2) as f32)
@@ -990,6 +1007,18 @@ impl Default for VolumetricCloudSettings {
     }
 }
 
+/// Renders a camera's clouds alone on black, still lit by the atmosphere: for judging cloud
+/// lighting (self-shadowing, multiple scattering, the sky's and the ground's light) without the
+/// sky, the sun's disk, the ground, the scene or the aerial perspective in front of the clouds
+/// changing the comparison. The clouds' own lighting is unchanged: the sun still reaches them
+/// through the atmosphere's transmittance and the cloud shadows, and the sky and ground still
+/// light them. Toggling it switches the cloud and sky pipelines (`CLOUD_ISOLATE`); the cloud
+/// history blends over a few frames.
+#[derive(Clone, Copy, Component, Default, Debug, ExtractComponent, Reflect)]
+#[extract_app(RenderApp)]
+#[reflect(Clone, Default, Debug)]
+pub struct CloudIsolation;
+
 /// Component that adds a volumetric cloud layer to the atmosphere.
 ///
 /// Add this component to an [`Atmosphere`] entity to enable volumetric clouds for cameras
@@ -1063,6 +1092,33 @@ pub struct VolumetricCloudLayer {
     /// fraction, so this scales the cloud fraction everywhere. 1 = the map as authored.
     pub coverage: f32,
 
+    /// Smoothstep edges of the procedural weather map's coverage (its R channel) on the coverage
+    /// potential, a tileable fBm with mean 0.5 (`fbm_noise_3d.wesl`): coverage is 0 below `x`
+    /// and 1 above `y`. The default (0.40, 0.75) carves clear sky between distinct cells. Applied
+    /// where the map is generated, so it holds over the whole map, out to the horizon (a
+    /// [`CloudInfluence`](weather::CloudInfluence) acts only inside the weather window around the
+    /// camera). Followed by [`VolumetricCloudLayer::weather_coverage_levels`].
+    ///
+    /// The weather map is shared by all views: the cumulus layer of the lowest-order camera
+    /// sets it (as with [`VolumetricCloudLayer::lifetime`]).
+    pub weather_coverage_edges: Vec2,
+
+    /// Levels of the weather map's coverage after [`VolumetricCloudLayer::weather_coverage_edges`]:
+    /// the smoothstep's output range `x..y` is stretched to 0..1 and clamped,
+    /// `saturate((coverage - x) / (y - x))`. As a cut and gain, `(coverage - cut) * gain`
+    /// saturated: `x = cut`, `y = cut + 1 / gain`. (0, 1) leaves the coverage as the smoothstep
+    /// gives it; (0.5, 1) keeps the cores of the coverage cells, at full coverage, and clears the
+    /// rest.
+    pub weather_coverage_levels: Vec2,
+
+    /// Depth of the mixed edge shell of the physical cloud scheme, as a fraction of the mean
+    /// excess of the noise over its threshold within the cloud (`cloud_noise_quantiles.wesl`):
+    /// liquid water rises linearly across the shell and is flat in the core. Smaller values
+    /// saturate the cores sooner (harder, more uniform bodies); larger, softer gradients. The
+    /// default 0.5 fits the aircraft composite of cumulus penetrations (Wang, Geerts & French
+    /// 2009). Changing it re-bakes the scheme table. Used by [`CloudProfiles::Physical`].
+    pub cloud_edge_shell: f32,
+
     /// Override of the wind at the cloud base (m/s, horizontal), which advects the cloud field.
     /// `None`: [`AtmosphereWind`] at the base altitude.
     pub wind: Option<Vec3>,
@@ -1098,7 +1154,6 @@ pub struct VolumetricCloudLayer {
     pub lifetime: f32,
     /// Accumulated cloud time (s), advanced by [`advance_cloud_wind`]; drives the life cycle.
     pub evolution_time: f32,
-
 }
 
 impl VolumetricCloudLayer {
@@ -1150,6 +1205,9 @@ impl Default for VolumetricCloudLayer {
             detail_noise_scale: 600.0,
             detail_strength: 1.0,
             coverage: 1.0,
+            weather_coverage_edges: Vec2::new(0.40, 0.75),
+            weather_coverage_levels: Vec2::new(0.0, 1.0),
+            cloud_edge_shell: 0.5,
             wind: None,
             profile_top_min: 0.25,
             wind_shear: None,
@@ -1253,7 +1311,8 @@ impl VolumetricCloudLayer {
         let top = self.cloud_layer_end - inner_radius;
         (
             self.wind.unwrap_or_else(|| profile.at(base)),
-            self.wind_shear.unwrap_or_else(|| profile.mean_shear(base, top)),
+            self.wind_shear
+                .unwrap_or_else(|| profile.mean_shear(base, top)),
         )
     }
 }
@@ -1423,7 +1482,11 @@ impl GpuThinCloudLayer {
         // P(g > g_c) = coverage. In-cloud mean of exp(sigma g):
         // E[exp(sigma g) | g > g_c] = exp(sigma^2 / 2) Q(g_c - sigma) / Q(g_c), Q = 1 - Phi.
         let coverage = ci.coverage.clamp(1e-4, 1.0);
-        let threshold = if coverage >= 1.0 { -40.0 } else { normal_quantile(1.0 - coverage) };
+        let threshold = if coverage >= 1.0 {
+            -40.0
+        } else {
+            normal_quantile(1.0 - coverage)
+        };
         let sigma = ci.ln_iwc_std.max(0.0);
         let in_cloud_mean = (0.5 * sigma * sigma).exp() * normal_sf(threshold - sigma)
             / normal_sf(threshold).max(1e-12);
@@ -1479,6 +1542,12 @@ pub struct GpuCloudLayers {
     /// Weather-map texel at the weather window's texel 0 (integer valued; `weather_window.wesl`),
     /// set per view from the camera at extraction.
     pub weather_window_origin: Vec2,
+    /// [`VolumetricCloudLayer::weather_coverage_edges`] (read by the weather-map generator).
+    pub weather_coverage_edges: Vec2,
+    /// [`VolumetricCloudLayer::weather_coverage_levels`] (read by the weather-map generator).
+    pub weather_coverage_levels: Vec2,
+    /// [`VolumetricCloudLayer::cloud_edge_shell`] (read by the scheme bake).
+    pub cloud_edge_shell: f32,
     /// Default cloud droplet number concentration of the physical channels (cm^-3): the layer's
     /// reference microphysics, LWC 1 g/m^3 at r_e 10 um, k N_d = 239 with k = 0.8 (Martin et al.
     /// 1994).
@@ -1496,6 +1565,8 @@ pub struct GpuCloudLayers {
     pub voxel_uvw_from_atmosphere: Mat4,
     /// 1 when a [`VoxelCloud`] is rendered.
     pub voxel_enabled: u32,
+    /// The rendered voxel cloud's density multiplier ([`VoxelCloud::density`]).
+    pub voxel_density: f32,
 }
 
 impl GpuCloudLayers {
@@ -1577,12 +1648,16 @@ impl GpuCloudLayers {
             coverage: c.coverage.max(0.0),
             shape_noise_scale: c.shape_noise_scale.max(1.0),
             weather_window_origin: Vec2::ZERO,
+            weather_coverage_edges: c.weather_coverage_edges,
+            weather_coverage_levels: c.weather_coverage_levels,
+            cloud_edge_shell: c.cloud_edge_shell.max(1e-3),
             droplet_number: 299.0,
             droplet_number_max: 299.0,
             thin_count: thin_count as u32,
             thin: thin_array,
             voxel_uvw_from_atmosphere: Mat4::IDENTITY,
             voxel_enabled: 0,
+            voxel_density: 1.0,
         }
     }
 }
@@ -1596,25 +1671,56 @@ fn normal_sf(x: f32) -> f32 {
 fn erfc(x: f64) -> f64 {
     let z = x.abs();
     let t = 1.0 / (1.0 + 0.5 * z);
-    let r = t * (-z * z - 1.265_512_23
-        + t * (1.000_023_68
-            + t * (0.374_091_96
-                + t * (0.096_784_18
-                    + t * (-0.186_288_06
-                        + t * (0.278_868_07
-                            + t * (-1.135_203_98
-                                + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77)))))))))
-        .exp();
-    if x >= 0.0 { r } else { 2.0 - r }
+    let r = t
+        * (-z * z - 1.265_512_23
+            + t * (1.000_023_68
+                + t * (0.374_091_96
+                    + t * (0.096_784_18
+                        + t * (-0.186_288_06
+                            + t * (0.278_868_07
+                                + t * (-1.135_203_98
+                                    + t * (1.488_515_87
+                                        + t * (-0.822_152_23 + t * 0.170_872_77)))))))))
+            .exp();
+    if x >= 0.0 {
+        r
+    } else {
+        2.0 - r
+    }
 }
 
 /// Standard normal quantile Phi^-1(p) (Acklam's rational approximation, |rel. error| < 1.2e-9).
 fn normal_quantile(p: f32) -> f32 {
     let p = (p as f64).clamp(1e-12, 1.0 - 1e-12);
-    const A: [f64; 6] = [-3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2, 1.383577518672690e2, -3.066479806614716e1, 2.506628277459239];
-    const B: [f64; 5] = [-5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2, 6.680131188771972e1, -1.328068155288572e1];
-    const C: [f64; 6] = [-7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783];
-    const D: [f64; 4] = [7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996, 3.754408661907416];
+    const A: [f64; 6] = [
+        -3.969683028665376e1,
+        2.209460984245205e2,
+        -2.759285104469687e2,
+        1.383_577_518_672_69e2,
+        -3.066479806614716e1,
+        2.506628277459239,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e1,
+        1.615858368580409e2,
+        -1.556989798598866e2,
+        6.680131188771972e1,
+        -1.328068155288572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-3,
+        -3.223964580411365e-1,
+        -2.400758277161838,
+        -2.549732539343734,
+        4.374664141464968,
+        2.938163982698783,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-3,
+        3.224671290700398e-1,
+        2.445134137142996,
+        3.754408661907416,
+    ];
     let x = if p < 0.02425 {
         let q = (-2.0 * p.ln()).sqrt();
         (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
@@ -1674,7 +1780,8 @@ pub fn advance_cloud_wind(
         let Some((atmosphere, wind)) = atmosphere_of(entity, of) else {
             continue;
         };
-        let (wind, _) = cirrus.resolved_wind(wind.unwrap_or(&default_wind), atmosphere.inner_radius);
+        let (wind, _) =
+            cirrus.resolved_wind(wind.unwrap_or(&default_wind), atmosphere.inner_radius);
         let step = Vec3::new(wind.x, 0.0, wind.z) * dt;
         cirrus.offset += step;
     }
@@ -1708,7 +1815,6 @@ pub fn apply_volumetric_cloud_settings(
         atmosphere_settings.cloud_max_render_size = cloud_settings.max_render_size;
     }
 }
-
 
 #[cfg(test)]
 mod cloud_layer_tests {

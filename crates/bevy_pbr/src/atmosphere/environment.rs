@@ -4,7 +4,7 @@ use crate::{
         AtmosphereTextures, AtmosphereTransform, AtmosphereTransforms, AtmosphereTransformsOffset,
         GpuAtmosphere,
     },
-    GpuCloudLayers, ExtractedAtmosphere, GpuAtmosphereSettings, GpuLights, LightMeta,
+    ExtractedAtmosphere, GpuAtmosphereSettings, GpuCloudLayers, GpuLights, LightMeta,
     LinearSampler, ScatteringMediumSampler, ViewLightsUniformOffset,
 };
 use bevy_asset::{load_embedded_asset, AssetServer, Assets, Handle, RenderAssetUsages};
@@ -38,8 +38,8 @@ use bevy_utils::default;
 use tracing::warn;
 
 use crate::detail_noise::DetailNoiseTexture;
-use crate::generate::EnvironmentMapFilterSlicing;
 use crate::fbm_noise::FbmNoiseTexture;
+use crate::generate::EnvironmentMapFilterSlicing;
 use crate::perlin_worley_noise::PerlinWorleyNoiseTexture;
 use crate::GpuScatteringMedium;
 
@@ -179,14 +179,29 @@ pub fn init_atmosphere_probe_layout(mut commands: Commands) {
                     33,
                     texture_3d(TextureSampleType::Float { filterable: true }),
                 ), // detail
-                (34, texture_2d(TextureSampleType::Float { filterable: true })), // vertical profiles
+                (
+                    34,
+                    texture_2d(TextureSampleType::Float { filterable: true }),
+                ), // vertical profiles
                 // Physical cloud scheme fluctuation (g, g^2, b, b^2), shape tile + mips (`fbm_noise.rs`).
-                (35, texture_3d(TextureSampleType::Float { filterable: true })),
+                (
+                    35,
+                    texture_3d(TextureSampleType::Float { filterable: true }),
+                ),
                 // Weather window around the camera: art (36) and physical (37) channels (`weather_window.wesl`).
-                (36, texture_2d(TextureSampleType::Float { filterable: true })),
-                (37, texture_2d(TextureSampleType::Float { filterable: true })),
+                (
+                    36,
+                    texture_2d(TextureSampleType::Float { filterable: true }),
+                ),
+                (
+                    37,
+                    texture_2d(TextureSampleType::Float { filterable: true }),
+                ),
                 // Voxel cloud data and sampler (`VoxelCloud`).
-                (64, texture_3d(TextureSampleType::Float { filterable: true })),
+                (
+                    64,
+                    texture_3d(TextureSampleType::Float { filterable: true }),
+                ),
                 (65, sampler(SamplerBindingType::Filtering)),
                 // output 2D array texture
                 (
@@ -202,10 +217,22 @@ pub fn init_atmosphere_probe_layout(mut commands: Commands) {
             // The cloud field (`cloud_field.wesl`), read by the probe's cloud lighting: SDF (the
             // grid cell), escape probability, the diffusion solve of the sunlight, and of the
             // sky and ground light (CLOUD_SKY_SH_BOUNDARY; bound regardless).
-            (44, texture_3d(TextureSampleType::Float { filterable: true })),
-            (48, texture_3d(TextureSampleType::Float { filterable: true })),
-            (59, texture_3d(TextureSampleType::Float { filterable: true })),
-            (68, texture_3d(TextureSampleType::Float { filterable: true })),
+            (
+                44,
+                texture_3d(TextureSampleType::Float { filterable: true }),
+            ),
+            (
+                48,
+                texture_3d(TextureSampleType::Float { filterable: true }),
+            ),
+            (
+                59,
+                texture_3d(TextureSampleType::Float { filterable: true }),
+            ),
+            (
+                68,
+                texture_3d(TextureSampleType::Float { filterable: true }),
+            ),
         )),
     );
 
@@ -342,52 +369,54 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
             let cloud_layer_binding = cloud_layer_uniforms.binding()?;
             // `gpu_medium` comes from the selected view's atmosphere above.
 
-            Some(render_device.create_bind_group(
-                "environment_bind_group_clouds",
-                &pipeline_cache.get_bind_group_layout(&layouts.environment_clouds),
-                // More entries than one `with_indices` tuple takes (32).
-                &DynamicBindGroupEntries::new_with_indices((
-                    // uniforms
-                    (0, atmosphere_uniforms.binding().unwrap()),
-                    (1, settings_uniforms.binding().unwrap()),
-                    (2, atmosphere_transforms.uniforms().binding().unwrap()),
-                    (3, view_uniforms.uniforms.binding().unwrap()),
-                    (4, lights_uniforms.view_gpu_lights.binding().unwrap()),
-                    // scattering medium luts and sampler
-                    (5, &gpu_medium.density_lut_view),
-                    (6, &gpu_medium.scattering_lut_view),
-                    (7, medium_sampler.sampler()),
-                    // atmosphere luts and sampler
-                    (8, &textures.transmittance_lut.default_view),
-                    (9, &textures.multiscattering_lut.default_view),
-                    (10, &textures.sky_view_lut.default_view),
-                    (11, &textures.aerial_view_lut.default_view),
-                    (12, &atmosphere_sampler.0),
-                    // cloud bindings
-                    (20, cloud_layer_binding.clone()),
-                    (21, &fbm_noise_texture.texture.default_view),
-                    (22, &**cloud_noise_sampler),
-                    (64, voxel_view),
-                    (65, &**voxel_sampler),
-                    (23, &textures.cloud_shadow_map.default_view),
-                    (24, &perlin_worley_noise_texture.texture.default_view),
-                    (25, stbn_view.as_ref()),
-                    (33, &detail_noise_texture.texture.default_view),
-                    (34, &fbm_noise_texture.profile.default_view),
-                    (35, &fbm_noise_texture.scheme_noise.default_view),
-                    (36, &textures.weather_window_art.default_view),
-                    (37, &textures.weather_window_physical.default_view),
-                    // output
-                    (13, &textures.environment),
-                ))
-                .extend_with_indices((
-                    // The cloud field, for the cloud lighting (`cloud_lighting.wesl`).
-                    (44, &textures.cloud_field_sdf.default_view),
-                    (48, &textures.cloud_field_esc.default_view),
-                    (59, &textures.cloud_field_diff.default_view),
-                    (68, &textures.cloud_field_diff_amb.default_view),
-                )),
-            ))
+            Some(
+                render_device.create_bind_group(
+                    "environment_bind_group_clouds",
+                    &pipeline_cache.get_bind_group_layout(&layouts.environment_clouds),
+                    // More entries than one `with_indices` tuple takes (32).
+                    &DynamicBindGroupEntries::new_with_indices((
+                        // uniforms
+                        (0, atmosphere_uniforms.binding().unwrap()),
+                        (1, settings_uniforms.binding().unwrap()),
+                        (2, atmosphere_transforms.uniforms().binding().unwrap()),
+                        (3, view_uniforms.uniforms.binding().unwrap()),
+                        (4, lights_uniforms.view_gpu_lights.binding().unwrap()),
+                        // scattering medium luts and sampler
+                        (5, &gpu_medium.density_lut_view),
+                        (6, &gpu_medium.scattering_lut_view),
+                        (7, medium_sampler.sampler()),
+                        // atmosphere luts and sampler
+                        (8, &textures.transmittance_lut.default_view),
+                        (9, &textures.multiscattering_lut.default_view),
+                        (10, &textures.sky_view_lut.default_view),
+                        (11, &textures.aerial_view_lut.default_view),
+                        (12, &atmosphere_sampler.0),
+                        // cloud bindings
+                        (20, cloud_layer_binding.clone()),
+                        (21, &fbm_noise_texture.texture.default_view),
+                        (22, &**cloud_noise_sampler),
+                        (64, voxel_view),
+                        (65, &**voxel_sampler),
+                        (23, &textures.cloud_shadow_map.default_view),
+                        (24, &perlin_worley_noise_texture.texture.default_view),
+                        (25, stbn_view.as_ref()),
+                        (33, &detail_noise_texture.texture.default_view),
+                        (34, &fbm_noise_texture.profile.default_view),
+                        (35, &fbm_noise_texture.scheme_noise.default_view),
+                        (36, &textures.weather_window_art.default_view),
+                        (37, &textures.weather_window_physical.default_view),
+                        // output
+                        (13, &textures.environment),
+                    ))
+                    .extend_with_indices((
+                        // The cloud field, for the cloud lighting (`cloud_lighting.wesl`).
+                        (44, &textures.cloud_field_sdf.default_view),
+                        (48, &textures.cloud_field_esc.default_view),
+                        (59, &textures.cloud_field_diff.default_view),
+                        (68, &textures.cloud_field_diff_amb.default_view),
+                    )),
+                ),
+            )
         })();
 
         commands.entity(entity).insert(AtmosphereProbeBindGroups {
@@ -403,7 +432,11 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
 /// - a probe on a camera ([`AtmosphereEnvironmentMapLight`] on a `Camera3d`) is that view;
 /// - a [`LightProbe`](bevy_light::LightProbe) region is rendered by one deterministic source view,
 ///   the first atmosphere view in [`SortedCameras`] ([`AtmosphereProbeSource`]).
-pub(super) fn probe_view(probe: Entity, probe_is_view: bool, source: &AtmosphereProbeSource) -> Option<Entity> {
+pub(super) fn probe_view(
+    probe: Entity,
+    probe_is_view: bool,
+    source: &AtmosphereProbeSource,
+) -> Option<Entity> {
     if probe_is_view {
         Some(probe)
     } else {
@@ -480,11 +513,15 @@ pub fn init_atmosphere_probe_pipeline(
         shader: load_embedded_asset!(asset_server.as_ref(), "environment.wesl"),
         // `CLOUD_TERMS` and `CLOUD_SKY_SH_BOUNDARY` as for the cloud pass: the probe's clouds
         // take the same lighting terms (`cloud_lighting.wesl`).
-        shader_defs: vec!["CLOUDS_ENABLED".into(), "ATMOSPHERE_NO_SHADOW_MAPS".into(), "ATMOSPHERE_ENV_PROBE".into()]
-            .into_iter()
-            .chain(crate::atmosphere::resources::cloud_term_defs())
-            .chain(crate::atmosphere::resources::cloud_sky_sh_defs())
-            .collect(),
+        shader_defs: vec![
+            "CLOUDS_ENABLED".into(),
+            "ATMOSPHERE_NO_SHADOW_MAPS".into(),
+            "ATMOSPHERE_ENV_PROBE".into(),
+        ]
+        .into_iter()
+        .chain(crate::atmosphere::resources::cloud_term_defs())
+        .chain(crate::atmosphere::resources::cloud_sky_sh_defs())
+        .collect(),
         ..default()
     });
 

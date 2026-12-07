@@ -298,7 +298,12 @@ impl GpuFogVolume {
             local_from_world: Mat4::from(transform.affine().inverse()),
             sigma_s: color * tint * volume.light_intensity * volume.scattering * density,
             sigma_t: density * (volume.absorption + volume.scattering),
-            params: Vec4::new(volume.scattering_asymmetry.clamp(-0.99, 0.99), 0.0, 0.0, 0.0),
+            params: Vec4::new(
+                volume.scattering_asymmetry.clamp(-0.99, 0.99),
+                0.0,
+                0.0,
+                0.0,
+            ),
         }
     }
 }

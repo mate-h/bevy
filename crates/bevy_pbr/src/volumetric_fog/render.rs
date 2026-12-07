@@ -11,7 +11,7 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
-    query::With,
+    query::{Has, With},
     resource::Resource,
     system::{Commands, Local, Query, Res, ResMut},
 };
@@ -48,16 +48,21 @@ use bevy_utils::prelude::default;
 use bitflags::bitflags;
 
 use crate::{
-    MeshPipelineViewLayoutKey, MeshPipelineViewLayouts, MeshViewBindGroup, ViewKeyCache,
-    VolumetricsSettings,
+    GpuCloudLayers, MeshPipelineViewLayoutKey, MeshPipelineViewLayouts, MeshViewBindGroup,
+    ViewKeyCache, VolumetricsSettings,
 };
 
 /// Whether a view's fog is rendered by the atmosphere's froxel grid instead of this pass: the
-/// camera has [`VolumetricsSettings`] enabled (the grid voxelizes the view's `FogVolume`s and
-/// scatters its `VolumetricLight` point and spot lights; the per-pixel pass would draw the same
-/// volumes a second time).
-fn froxels_take_over(settings: Option<&VolumetricsSettings>) -> bool {
-    settings.is_some_and(|s| s.enabled)
+/// grid runs for the view ([`VolumetricsSettings::runs`]: enabled, with cloud layers and without
+/// MSAA). The grid voxelizes the view's `FogVolume`s and scatters its `VolumetricLight` point and
+/// spot lights; the per-pixel pass would draw the same volumes a second time. When the grid does
+/// not run, this pass keeps the fog.
+fn froxels_take_over(
+    settings: Option<&VolumetricsSettings>,
+    has_cloud_layers: bool,
+    msaa: &Msaa,
+) -> bool {
+    settings.is_some_and(|s| s.runs(has_cloud_layers, msaa.samples()))
 }
 
 use super::FogAssets;
@@ -614,7 +619,16 @@ pub fn prepare_volumetric_fog_pipelines(
     mut pipelines: ResMut<SpecializedRenderPipelines<VolumetricFogPipeline>>,
     volumetric_lighting_pipeline: Res<VolumetricFogPipeline>,
     fog_assets: Res<FogAssets>,
-    view_targets: Query<(Entity, &ExtractedView, Option<&VolumetricsSettings>), With<VolumetricFog>>,
+    view_targets: Query<
+        (
+            Entity,
+            &ExtractedView,
+            Option<&VolumetricsSettings>,
+            Has<GpuCloudLayers>,
+            &Msaa,
+        ),
+        With<VolumetricFog>,
+    >,
     meshes: Res<RenderAssets<RenderMesh>>,
     view_key_cache: Res<ViewKeyCache>,
 ) {
@@ -623,9 +637,11 @@ pub fn prepare_volumetric_fog_pipelines(
         return;
     };
 
-    for (entity, view, volumetrics) in view_targets.iter() {
-        if froxels_take_over(volumetrics) {
-            commands.entity(entity).remove::<ViewVolumetricFogPipelines>();
+    for (entity, view, volumetrics, has_cloud_layers, msaa) in view_targets.iter() {
+        if froxels_take_over(volumetrics, has_cloud_layers, msaa) {
+            commands
+                .entity(entity)
+                .remove::<ViewVolumetricFogPipelines>();
             continue;
         }
         let Some(mesh_pipeline_key) = view_key_cache.get(&view.retained_view_entity) else {
@@ -669,6 +685,8 @@ pub fn prepare_volumetric_fog_uniforms(
         &ExtractedView,
         &VolumetricFog,
         Option<&VolumetricsSettings>,
+        Has<GpuCloudLayers>,
+        &Msaa,
     )>,
     fog_volumes: Query<(Entity, &FogVolume, &GlobalTransform)>,
     render_device: Res<RenderDevice>,
@@ -689,8 +707,10 @@ pub fn prepare_volumetric_fog_uniforms(
         return;
     };
 
-    for (view_entity, extracted_view, volumetric_fog, volumetrics) in view_targets.iter() {
-        if froxels_take_over(volumetrics) {
+    for (view_entity, extracted_view, volumetric_fog, volumetrics, has_cloud_layers, msaa) in
+        view_targets.iter()
+    {
+        if froxels_take_over(volumetrics, has_cloud_layers, msaa) {
             // The froxel grid renders this view's fog volumes (`VolumetricsSettings`).
             commands.entity(view_entity).remove::<ViewVolumetricFog>();
             continue;

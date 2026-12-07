@@ -42,12 +42,16 @@ static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static QUERY_SET: OnceLock<QuerySet> = OnceLock::new();
 
 fn path() -> Option<&'static str> {
-    PATH.get_or_init(|| std::env::var("ATMOSPHERE_GPU_TIMING").ok()).as_deref()
+    PATH.get_or_init(|| std::env::var("ATMOSPHERE_GPU_TIMING").ok())
+        .as_deref()
 }
 
 fn state(device: &RenderDevice) -> Option<&'static Mutex<State>> {
     path()?;
-    if !device.features().contains(bevy_render::settings::WgpuFeatures::TIMESTAMP_QUERY) {
+    if !device
+        .features()
+        .contains(bevy_render::settings::WgpuFeatures::TIMESTAMP_QUERY)
+    {
         return None;
     }
     Some(STATE.get_or_init(|| {
@@ -63,7 +67,13 @@ fn state(device: &RenderDevice) -> Option<&'static Mutex<State>> {
             usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        Mutex::new(State { query_set, resolve, names: Vec::new(), frame: 0, pending: Vec::new() })
+        Mutex::new(State {
+            query_set,
+            resolve,
+            names: Vec::new(),
+            frame: 0,
+            pending: Vec::new(),
+        })
     }))
 }
 
@@ -71,14 +81,19 @@ fn slot(device: &RenderDevice, name: &'static str) -> Option<(&'static QuerySet,
     let mut s = state(device)?.lock().unwrap();
     let i = s.names.len() as u32;
     if i >= MAX_PASSES {
-        bevy_log::warn_once!("gpu_timing: more than {MAX_PASSES} passes in a frame, {name} and later are not timed");
+        bevy_log::warn_once!(
+            "gpu_timing: more than {MAX_PASSES} passes in a frame, {name} and later are not timed"
+        );
         return None;
     }
     s.names.push(name);
     Some((QUERY_SET.get()?, i * 2))
 }
 
-pub fn compute(device: &RenderDevice, name: &'static str) -> Option<ComputePassTimestampWrites<'static>> {
+pub fn compute(
+    device: &RenderDevice,
+    name: &'static str,
+) -> Option<ComputePassTimestampWrites<'static>> {
     slot(device, name).map(|(q, i)| ComputePassTimestampWrites {
         query_set: q,
         beginning_of_pass_write_index: Some(i),
@@ -86,7 +101,10 @@ pub fn compute(device: &RenderDevice, name: &'static str) -> Option<ComputePassT
     })
 }
 
-pub fn render(device: &RenderDevice, name: &'static str) -> Option<RenderPassTimestampWrites<'static>> {
+pub fn render(
+    device: &RenderDevice,
+    name: &'static str,
+) -> Option<RenderPassTimestampWrites<'static>> {
     slot(device, name).map(|(q, i)| RenderPassTimestampWrites {
         query_set: q,
         beginning_of_pass_write_index: Some(i),
@@ -110,8 +128,17 @@ pub fn end_frame(device: &RenderDevice, encoder: &mut CommandEncoder) {
             if r.is_err() {
                 return;
             }
-            let data = b.slice(..).get_mapped_range().map(|v| v.to_vec()).unwrap_or_default();
-            let ts: Vec<u64> = data.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            let data = b
+                .slice(..)
+                .get_mapped_range()
+                .map(|v| v.to_vec())
+                .unwrap_or_default();
+            let ts: Vec<u64> = data
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
+                .collect();
             let mut out = String::new();
             for (k, n) in names.iter().enumerate() {
                 let (a, e) = (ts[2 * k], ts[2 * k + 1]);
@@ -119,7 +146,11 @@ pub fn end_frame(device: &RenderDevice, encoder: &mut CommandEncoder) {
                     out += &format!("{f},{n},{:.4}\n", (e - a) as f64 * 1e-6);
                 }
             }
-            if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+            if let Ok(mut fh) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+            {
                 let _ = fh.write_all(out.as_bytes());
             }
         });

@@ -141,6 +141,17 @@ pub fn extract_camera_components<C, F>(
 
     for (camera, render_entity, row) in &query {
         let Some(extracted_component) = C::extract_component(row) else {
+            // As `ExtractComponentPlugin` does: `None` removes the component.
+            match omnidirectional_cameras.get(&camera) {
+                None => {
+                    commands.entity(render_entity).try_remove::<C::Target>();
+                }
+                Some(faces) => {
+                    for &(face_entity, _) in faces {
+                        commands.entity(face_entity).try_remove::<C::Target>();
+                    }
+                }
+            }
             continue;
         };
 
@@ -206,7 +217,6 @@ pub fn extract_omnidirectional_cameras(
             &ActiveCubemapSides,
             &RenderTarget,
             &Msaa,
-            Has<NoIndirectDrawing>,
         )>,
     >,
     mut omnidirectional_cameras: ResMut<RenderOmnidirectionalCameras>,
@@ -229,7 +239,6 @@ pub fn extract_omnidirectional_cameras(
         active_cubemap_sides,
         render_target,
         msaa,
-        no_indirect_drawing,
     ) in &query
     {
         if !camera.is_active {
@@ -366,7 +375,6 @@ pub fn extract_omnidirectional_cameras(
             // Omni faces always use CPU draw lists. GPU frustum culling is keyed off
             // per-face frusta that are still easy to get wrong for 90° cubemap views,
             // which shows up as "only one cube appears in the probe".
-            let _ = no_indirect_drawing;
             entity_commands.insert(NoIndirectDrawing);
         }
     }

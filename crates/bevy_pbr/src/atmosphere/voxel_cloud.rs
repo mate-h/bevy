@@ -14,7 +14,9 @@ use bevy_transform::components::{GlobalTransform, Transform};
 ///
 /// The data is an RGBA 3D texture laid out as `tools/nvdf_to_ktx2.py` writes it: R the
 /// dimensional profile (0 no cloud .. 1 full cloud), G the detail type (0 wispy .. 1 billowy),
-/// B the density scale, A the signed distance to the cloud (-256 m .. 4096 m mapped to 0 .. 1).
+/// B the density scale, A the signed distance to the cloud (-256 m .. 4096 m mapped to 0 .. 1);
+/// RGBA16 UNORM from the pack's VDBs (the float signed distance in 0.066 m steps), RGBA8 UNORM
+/// from its TGAs (17 m steps).
 /// Width is X, height is Y (row 0 at the bottom of the box), depth is Z. The values are data, not
 /// colors: load the image with `ImageLoaderSettings::is_srgb = false`, or the sampler
 /// gamma-decodes them.
@@ -27,7 +29,7 @@ use bevy_transform::components::{GlobalTransform, Transform};
 /// [`Self::NUBIS_PACK_VOXEL_SIZE`]). The voxel cloud belongs to the atmosphere's [`VolumetricCloudLayer`]
 /// (`crate::VolumetricCloudLayer`): it uses the layer's optical properties and density, and
 /// must lie within its altitude range; without a layer it is not drawn. One voxel cloud is
-/// rendered (the first).
+/// rendered (the first). [`Self::density`] multiplies its density.
 #[derive(Component, Clone, Debug, Reflect)]
 #[reflect(Component, Default, Clone)]
 #[require(Transform)]
@@ -36,19 +38,26 @@ pub struct VoxelCloud {
     pub data: Handle<Image>,
     /// Edge of a voxel in metres (cubic voxels), before the transform's scale.
     pub voxel_size: f32,
+    /// Density multiplier (art units, default 1.0): scales the cloud's extinction everywhere it
+    /// is read (view, lighting, shadows), on top of the layer's density. A small cloud reads
+    /// thin because its optical depth is small; raising this makes it optically thicker (darker
+    /// cores, more contrast) without scaling the box. The cloud's shape is unchanged.
+    pub density: f32,
 }
 
 impl VoxelCloud {
-    /// The voxel size of the Nubis Voxel Cloud Pack: its clouds fill a domain of 512 x 64 x 512
-    /// voxels, the Burning Shores cloud area of ~4 km x 4 km with ~500 m of vertical space
-    /// (Schneider 2023): 4000 m / 512.
-    pub const NUBIS_PACK_VOXEL_SIZE: f32 = 4000.0 / 512.0;
+    /// The voxel size of the Nubis Voxel Cloud Pack: 8 m, the transform of its VDBs' grids
+    /// (`NVDFs/Examples/*/VDB/*.vdb`: `UniformScaleTranslateMap`, scale 8, translation (-2044,
+    /// 324, -2044)). Its clouds fill a domain of 512 x 64 x 512 voxels, 4096 x 512 x 4096 m, the
+    /// Burning Shores cloud area of ~4 km x 4 km with ~500 m of vertical space (Schneider 2023).
+    pub const NUBIS_PACK_VOXEL_SIZE: f32 = 8.0;
 
     /// A voxel cloud with the Nubis pack's voxel size ([`Self::NUBIS_PACK_VOXEL_SIZE`]).
     pub fn nubis_pack(data: Handle<Image>) -> Self {
         Self {
             data,
             voxel_size: Self::NUBIS_PACK_VOXEL_SIZE,
+            density: 1.0,
         }
     }
 
@@ -103,7 +112,9 @@ pub(crate) fn voxel_cloud_view<'a>(
     fallback: &'a bevy_render::texture::FallbackImage,
 ) -> &'a bevy_render::render_resource::TextureView {
     match extracted.image.and_then(|id| images.get(id)) {
-        Some(gpu) if gpu.texture.dimension() == bevy_render::render_resource::TextureDimension::D3 => {
+        Some(gpu)
+            if gpu.texture.dimension() == bevy_render::render_resource::TextureDimension::D3 =>
+        {
             &gpu.texture_view
         }
         Some(_) => {

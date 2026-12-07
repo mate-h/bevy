@@ -50,10 +50,15 @@ pub fn note(line: &str) {
         let mut header = format!(
             "commit: {}\nuncommitted changes: {}\n",
             git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into()),
-            git(&["status", "--porcelain", "--untracked-files=no"]).map_or("unknown".into(), |s| (!s.is_empty()).to_string()),
+            git(&["status", "--porcelain", "--untracked-files=no"])
+                .map_or("unknown".into(), |s| (!s.is_empty()).to_string()),
         );
         let mut vars: Vec<_> = std::env::vars()
-            .filter(|(k, _)| ["ATMOSPHERE_", "CLOUD_", "BEVY_"].iter().any(|p| k.starts_with(p)))
+            .filter(|(k, _)| {
+                ["ATMOSPHERE_", "CLOUD_", "BEVY_"]
+                    .iter()
+                    .any(|p| k.starts_with(p))
+            })
             .collect();
         vars.sort();
         for (k, v) in vars {
@@ -79,7 +84,11 @@ pub fn begin_frame(frame: u32) -> Option<u32> {
         let file = format!("{dir}/{file}");
         buffer.slice(..).map_async(MapMode::Read, move |r| {
             if r.is_ok() {
-                let data = b.slice(..).get_mapped_range().map(|v| v.to_vec()).unwrap_or_default();
+                let data = b
+                    .slice(..)
+                    .get_mapped_range()
+                    .map(|v| v.to_vec())
+                    .unwrap_or_default();
                 let _ = std::fs::write(&file, data);
                 println!("cloud dump: {file}");
             }
@@ -110,7 +119,9 @@ pub fn dump(
     ext: &str,
 ) {
     if let Ok(only) = std::env::var("CLOUD_DUMP_ONLY")
-        && !only.split(',').any(|p| !p.is_empty() && name.starts_with(p.trim()))
+        && !only
+            .split(',')
+            .any(|p| !p.is_empty() && name.starts_with(p.trim()))
     {
         return;
     }

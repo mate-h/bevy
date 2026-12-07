@@ -118,6 +118,13 @@ impl Plugin for WinitPlugin {
             let initial_windows = initial_windows_state.get(app.world()).unwrap();
             let initially_focused = initial_windows.iter().any(|(_, window)| window.focused);
             event_loop_builder.with_activate_ignoring_other_apps(initially_focused);
+            // An app whose windows all start unfocused (headless captures, background tools)
+            // runs as an accessory app: no Dock icon, and macOS never activates it or brings its
+            // windows forward, so it cannot steal focus from the app the user is working in.
+            if !initially_focused && !initial_windows.is_empty() {
+                event_loop_builder
+                    .with_activation_policy(winit::platform::macos::ActivationPolicy::Accessory);
+            }
         }
 
         #[cfg(target_os = "windows")]

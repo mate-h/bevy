@@ -47,7 +47,7 @@ import package::atmosphere::{
         cloud_field_uvw,
         get_cloud_medium_density,
         sample_cloud_field_density_and_grad,
-        cloud_layer_segment, cloud_layer, get_cloud_medium_density_lod,
+        cloud_layer_segment, cloud_layer, get_cloud_medium_density_lod, cloud_step_scatter_od,
         get_cloud_absorption_coeff,
         get_cloud_scattering_coeff,
         sample_cloud_contribution,
@@ -343,6 +343,25 @@ fn stbn_vec3(texel: vec2<u32>, frame: u32) -> vec3<f32> {
         interleaved_gradient_noise(p, frame + IGN_CHANNEL_FRAME_OFFSET),
         interleaved_gradient_noise(p, frame + 2u * IGN_CHANNEL_FRAME_OFFSET),
     );
+}
+
+/// A frame-independent (static) [0, 1) noise value for `texel`: STBN layer 0 when bound, else a
+/// PCG hash (white noise). Not `stbn_vec3(texel, 0u)`: its IGN fallback at a constant frame is a
+/// sawtooth plane wave across the screen (fract of a linear function of the pixel), a fixed
+/// lattice that, as a quadrature jitter, beats against the march's step phase into regular
+/// diagonal stripes (~7-8 px at 1280x720, bevy-1u6.8). Animated IGN scrolls and averages; a
+/// static one never does.
+@if(CLOUDS_ENABLED)
+fn stbn_static(texel: vec2<u32>) -> f32 {
+    let stbn_dims = textureDimensions(stbn_texture);
+    if (all(stbn_dims > vec2(1u))) {
+        return textureLoad(stbn_texture, vec2<i32>(texel) % vec2<i32>(stbn_dims), 0, 0).r;
+    }
+    var h = texel.x * 747796405u + 2891336453u;
+    h = (h ^ (texel.y * 2654435761u)) * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    return f32(h >> 8u) * (1.0 / 16777216.0);
 }
 
 /// Helper for cloud shadow PCF: evaluates transmittance from shadow map data.
@@ -1174,7 +1193,7 @@ fn raymarch_atmosphere_jittered(
             // length: sigma_s times the radiance per unit sigma_s; the cloud pass integrates the
             // same product over its segments.
             if (cloud_density > 0.0) {
-                let lighting = cloud_sample_lighting(p, ray_dir, view_od_in_cloud + 0.5 * cloud_sigma_t * sub_dt,
+                let lighting = cloud_sample_lighting(p, ray_dir, view_od_in_cloud + cloud_step_scatter_od(cloud_sigma_t * sub_dt),
                     0.0, sigma_s_unit, sigma_t_unit, sky_irr, 0.0, 0u, CLOUD_LIGHT_SHADOW_MAP, cloud_density);
                 inscattering += cloud_density * sigma_s_unit * lighting.radiance;
                 view_od_in_cloud += cloud_sigma_t * sub_dt;

@@ -523,6 +523,15 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
         inscattering = inscattering * t_c + clouds.rgb;
         transmittance *= t_c;
     }
+    // CloudIsolation: the clouds alone over black, opaque (no sky, sun disk, ground, scene or
+    // near froxels). The cloud pass left out the haze in front of them (`CLOUD_ISOLATE`).
+    @if(CLOUD_ISOLATE) {
+    let cloud_only = select(vec3(0.0), clouds.rgb, clouds.a < 0.999 && cloud_t > 0.0);
+    @if(DUAL_SOURCE_BLENDING)
+    return RenderSkyOutput(vec4(cloud_only, 0.0), vec4(vec3(0.0), 1.0));
+    @if(!DUAL_SOURCE_BLENDING)
+    return RenderSkyOutput(vec4(cloud_only, 0.0));
+    }
     }
 
     @if(VOLUMETRICS_APPLY) {

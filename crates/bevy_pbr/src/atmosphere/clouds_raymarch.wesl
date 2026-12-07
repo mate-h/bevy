@@ -22,18 +22,18 @@ import package::atmosphere::{
         uv_to_ray_direction, uv_to_ray_direction_unjittered, uv_to_ndc, ndc_to_camera_dist, get_view_position,
         sample_transmittance_lut, sample_multiscattering_lut, sample_sky_view_lut, direction_world_to_atmosphere, sample_cloud_shadow_map, cloud_shadow_frame, cloud_shadow_ground_uv, cloud_shadow_optical_depth, cloud_far_transmittance,
         hg_phase, cloud_mie_phase, CLOUD_MIE_MEAN_COS, CLOUD_MIE_G_HG, CLOUD_MIE_G_D, CLOUD_MIE_ALPHA, CLOUD_MIE_W_D, sample_aerial_view_lut, raymarch_atmosphere_jittered, sample_density_lut, sample_scattering_lut,
-        ABSORPTION_DENSITY, SCATTERING_DENSITY, stbn_vec3, GOLDEN_RATIO_FRAC,
+        ABSORPTION_DENSITY, SCATTERING_DENSITY, stbn_vec3, stbn_static, GOLDEN_RATIO_FRAC,
     },
     clouds::{
         cloud_layer_segment, get_cloud_medium_density_coarse, near_camera_reshape,
-        get_cloud_medium_density_lod, cloud_mip_from_distance, get_cloud_scattering_coeff,
+        get_cloud_medium_density_lod, cloud_mip_from_distance, get_cloud_scattering_coeff, cloud_step_scatter_od,
         get_cloud_absorption_coeff, cloud_density_context, cloud_layer, cirrus_slant_optical_depth, CIRRUS_SLICES,
         cloud_field_uvw, cloud_field_voxel_m, CLOUD_FIELD_EXTENT_M, CLOUD_FIELD_RES_Z,
         cloud_profile_lut, CLOUD_PROFILE_TYPE_ROWS, CLOUD_SCHEME_ROW,
         cloud_column_at, CloudColumn, cloud_coarse_from_column, cloud_shape_from_column, CLOUD_USE_NOISE_SHAPE,
         cloud_field_frame_xz, cloud_far_grid_cell, cloud_far_grid_texel, cloud_far_grid_tag,
         CLOUD_FAR_GRID_RES_Z, CLOUD_FAR_GRID_CELL_M, cloud_shadow_lod, CLOUD_SHADOW_WARP_A,
-        voxel_cloud_sdf, VOXEL_SDF_UNKNOWN, NVDF_SDF_QUANTUM_M, cloud_droplet_extinction_factor,
+        voxel_cloud_sdf, VOXEL_SDF_UNKNOWN, cloud_droplet_extinction_factor,
     },
 };
 
@@ -149,6 +149,52 @@ const CLOUD_LIT_SAMPLES: u32 = 6u;
 // on the stack, and set the march loop's register budget (spills, bevy-sgl.1). 6 KB per group.
 var<workgroup> lit_samples: array<array<vec4<f32>, 64>, CLOUD_LIT_SAMPLES>;
 
+// Cloud-entry refinement (bevy-20n.14; `ATM_DBG_NO_ENTRY_REFINE` turns it off). A long fine
+// step (0.1-1.8 km beyond a few km) that enters a cloud from empty space puts its one sample a
+// static-jittered fraction of the step past the body's surface, and lighting it there starts the
+// light march up to a step deep: distant clouds came out dull (lit/shadow 1.97 vs 2.55 against a
+// 16x finer march, legacy preset) and grainy, the per-pixel jitter's pattern showing through.
+// The entry's lit sample is moved to the surface instead: bisection over the step before it (the
+// previous fine sample, or the coarse step back, was empty), then the step's mean scattering
+// depth below it (`cloud_step_scatter_od(sigma_t dt) / sigma_t`, ~1 / sigma_t for the usual
+// opaque far step), never deeper than the old sample. Only the lighting position moves: the
+// step's optical depth, its in-scatter weight and the depth stay those of the jittered sample,
+// so the transmittance estimator is untouched. Done after the march (in the lighting loop, on
+// entries flagged by a negative view optical depth), so the march loop keeps its registers.
+// Blended in over 2-4 km: nearer clouds are bit-identical. Front view vs that march (NO_TAA, band
+// relRMSE blurred, legacy / fair_weather): 0.133 / 0.104 without; with 0, 1, 2, 4, 8 bisection
+// steps 0.100 / 0.094, 0.096 / 0.092, 0.090 / 0.097, 0.094 / 0.100, 0.093 / 0.100 (most of the
+// gain is moving the light off the jittered sample at all; lighting at the surface itself, without
+// the scattering depth, 0.108 / 0.123). Two steps resolve a quarter step (<= 450 m).
+const CLOUD_ENTRY_REFINE_START_M: f32 = 2000.0;
+const CLOUD_ENTRY_REFINE_FULL_M: f32 = 4000.0;
+const CLOUD_ENTRY_REFINE_ITERS: u32 = 0u;
+
+/// The view march's fine density at p (one sample, as in the march loop).
+fn cloud_view_density(p: vec3<f32>, mip: f32) -> f32 {
+    let r_p = length(p);
+    if (CLOUD_USE_NOISE_SHAPE) {
+        let in_shell = r_p >= cloud_layer.cloud_layer_start && r_p <= cloud_layer.cloud_layer_end;
+        return select(0.0, cloud_shape_from_column(cloud_column_at(r_p, p), mip) * cloud_layer.cloud_density, in_shell);
+    }
+    return get_cloud_medium_density_lod(r_p, p, mip);
+}
+
+/// Distance at which to light an entry sample recorded at `t` (density > 0, the step before it
+/// empty): see CLOUD_ENTRY_REFINE_START_M. `sigma_t` the step's extinction, `tau_v` its mean
+/// scattering optical depth (the lit sample's view optical depth at an entry).
+fn cloud_refine_entry(origin: vec3<f32>, dir: vec3<f32>, t: f32, sigma_t: f32, tau_v: f32) -> f32 {
+    let mip = cloud_mip_from_distance(t);
+    var lo = t - cloud_view_step(t);
+    var hi = t;
+    for (var i = 0u; i < CLOUD_ENTRY_REFINE_ITERS; i++) {
+        let mid = 0.5 * (lo + hi);
+        if (cloud_view_density(origin + dir * mid, mip) > 0.0) { hi = mid; } else { lo = mid; }
+    }
+    let t_ref = min(0.5 * (lo + hi) + tau_v / max(sigma_t, 1e-9), t);
+    return mix(t, t_ref, smoothstep(CLOUD_ENTRY_REFINE_START_M, CLOUD_ENTRY_REFINE_FULL_M, t));
+}
+
 // Order in which the 4 pixels of each 2x2 half-res block are traced (shared with reconstruct).
 const CHECKER_OFFSETS: array<vec2<u32>, 4> = array(
     vec2(0u, 0u), vec2(1u, 1u), vec2(1u, 0u), vec2(0u, 1u)
@@ -232,7 +278,9 @@ fn composite_cirrus(layer: u32, c: vec4<f32>, depth_io: ptr<function, f32>, orig
     l_ci += j * (1.0 - t_view);
     var t_ap = sample_transmittance_lut_segment(r, mu, t_ci);
     t_ap = t_ap * exp(sample_transmittance_lut_segment_tau_red(r, mu, t_ci));
-    let lum_ci = (t_ap * l_ci + (1.0 - t_view) * sample_sky_view_lut(r, dir)) * view.exposure;
+    var lum_ci = (t_ap * l_ci + (1.0 - t_view) * sample_sky_view_lut(r, dir)) * view.exposure;
+    // CloudIsolation: the sheet's own light, no haze in front of it.
+    @if(CLOUD_ISOLATE) { lum_ci = l_ci * view.exposure; }
     // Representative depth weighted by each layer's visible opacity: the layer behind is seen
     // through the one in front (audit 27: above the sheet the cumulus kept its full weight 1 - T_c,
     // so an opaque cirrus foreground still pulled the depth to the cumulus behind it).
@@ -653,11 +701,44 @@ fn ref_sun_vis(p: vec3<f32>, l: vec3<f32>, ch: u32) -> f32 {
     return v;
 }
 
+/// ATM_DBG_REF_NO_CLEAR_REENTRY (bevy-e3a.16, measurement): whether the flight from `p1 - d len`
+/// to `p1` crossed a run of clear air (zero cloud density, 10 m samples, at most 512) at least one
+/// cloud-field cell long along d (187.5 m horizontally, the layer depth / 32 vertically). The
+/// realtime solve's Marshak faces to clear field cells let the diffuse light out and never take it
+/// back in, so light leaving one cloud (or lobe) and entering another across a clear cell is the
+/// part of the reference the solve cannot have.
+fn ref_clear_gap(p1: vec3<f32>, d: vec3<f32>, len: f32) -> bool {
+    let up = normalize(p1);
+    let v = dot(d, up);
+    let hz = (cloud_layer.cloud_layer_end - cloud_layer.cloud_layer_start) / f32(CLOUD_FIELD_RES_Z);
+    let cell = 1.0 / max(max(abs(d.x), abs(d.z)) / cloud_field_voxel_m(), abs(v) / hz);
+    if (len < cell) { return false; }
+    let n = min(u32(ceil(len / 10.0)), 512u);
+    let step = len / f32(n);
+    var run = 0.0;
+    for (var i = 0u; i < n; i++) {
+        let q = p1 - d * ((f32(i) + 0.5) * step);
+        if (ref_cloud_density(q) > 0.0) {
+            run = 0.0;
+        } else {
+            run += step;
+            if (run >= cell) { return true; }
+        }
+    }
+    return false;
+}
+
 fn cloud_reference_trace(origin: vec3<f32>, view_dir: vec3<f32>, t_scene: f32, px: vec2<u32>) -> RefOut {
     let sample_index = view.frame_count / 4u;
     // Decorrelated per pixel and per frame (nested PCG hashes; a linear seed correlates).
     var salt = 0u;
     @if(CLOUD_REF_SEED2) { salt = 0x9e3779b9u; }
+    // CLOUD_REF_SEED=<0..15> (resources.rs, four bit defs): independent sample streams, so
+    // several reference processes can run side by side and their means be averaged.
+    @if(CLOUD_REF_SEED_B0) { salt ^= 0x85ebca6bu; }
+    @if(CLOUD_REF_SEED_B1) { salt ^= 0xc2b2ae35u; }
+    @if(CLOUD_REF_SEED_B2) { salt ^= 0x27d4eb2fu; }
+    @if(CLOUD_REF_SEED_B3) { salt ^= 0x165667b1u; }
     ref_rng = ref_hash(px.x ^ ref_hash(px.y ^ ref_hash(view.frame_count ^ salt)));
     ref_camera = origin;
     ref_caps = vec4(0.0);
@@ -690,12 +771,19 @@ fn cloud_reference_trace(origin: vec3<f32>, view_dir: vec3<f32>, t_scene: f32, p
     // clouds scatter, orders >= 1, to compare with the realtime sun terms); 0 after any air or
     // ground event (sky/ground ambient and haze).
     var nee_w = 1.0;
+    // ATM_DBG_REF_NO_CLEAR_REENTRY: whether the last event was a cloud scatter.
+    var after_cloud = false;
     var bounce = 0u;
     for (; bounce < REF_MAX_BOUNCES; bounce++) {
         let f = ref_flight(p, d, t_max, ch, air_max, false);
         if (bounce == 0u) { first_t = f.t; }
         if (f.event == 0u || f.event == 5u || f.event == 3u) { break; }
         p = p + d * f.t;
+        @if(ATM_DBG_REF_NO_CLEAR_REENTRY) {
+            // A cloud scatter reached from another across a clear field cell: the path ends.
+            if (f.event == 2u && after_cloud && ref_clear_gap(p, d, f.t)) { break; }
+        }
+        after_cloud = f.event == 2u;
         t_max = 1e30;
         if (f.event == 4u) {
             if (bounce == 0u && t_scene < 1e29) { break; } // scene geometry handled by the raster
@@ -842,10 +930,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         let jitter = noise.r;
         let tap_jitter = noise.g;
         // Static (frame-independent) view-march jitter for samples beyond
-        // CLOUD_JITTER_ANIMATED_MAX_M: STBN layer 0 of the *screen* pixel, which is the same
+        // CLOUD_JITTER_ANIMATED_MAX_M: STBN layer 0 (`stbn_static`) of the *screen* pixel, the same
         // whenever that pixel is traced (the trace texel `id.xy` maps to a different screen
         // pixel each frame of the checkerboard cycle, so it cannot index a static value).
-        let jitter_static = stbn_vec3(half_px, 0u).r;
+        let jitter_static = stbn_static(half_px);
 
         let sigma_s_unit = get_cloud_scattering_coeff();
         let sigma_t_unit = sigma_s_unit + get_cloud_absorption_coeff();
@@ -1038,13 +1126,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                     // the larger of the two fields': both bound the distance to any cloud, the
                     // coarse one (187 m voxels, 2.5 voxels of margin) to every cloud, the NVDF's
                     // to the voxel cloud, the only cloud in its box (`cloud_column_at`), capped by
-                    // the box's side. Surface band: the NVDF stores the distance in steps of
-                    // NVDF_SDF_QUANTUM_M (17.07 m, 8-bit codes rounded to the step), so the cloud
-                    // (profile > 0) extends up to one step past the decoded 0 (the pack's
-                    // parkouring cloud: every occupied voxel has a code <= 16, i.e. a distance
-                    // <= one step); the leap stops one step short of the surface and the band
-                    // [0, one step) is marched at the fine spacing, so the coarse predicate meets
-                    // the first occupied voxel as without the leap. Like the far grid's, the leap
+                    // the box's side. Surface band: the cloud's (profile > 0) fringe extends
+                    // past the field's zero, so `voxel_cloud_sdf` is the distance less a margin
+                    // (NVDF_SDF_MARGIN_M, 1.5 of the pack's voxels, scaled with the box) and the
+                    // band [0, margin) is marched at the fine spacing, so the coarse predicate
+                    // meets the first occupied voxel as without the leap. Like the far grid's, the leap
                     // is certified clear, so it is a re-entry: the hit after it does not step
                     // back over it (stepping back re-marched the whole leap at the fine spacing
                     // and cost more than the leap saved), only over the jittered fraction of a
@@ -1052,7 +1138,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                     @if(!ATM_DBG_NO_NVDF_SKIP) {
                         let d_nvdf = voxel_cloud_sdf(p);
                         if (d_nvdf < VOXEL_SDF_UNKNOWN) {
-                            let leap = d_nvdf - NVDF_SDF_QUANTUM_M;
+                            let leap = d_nvdf;
                             if (leap > skip) {
                                 reentry_i += 1u;
                                 let phase = fract(cloud_march_jitter(t, jitter, jitter_static) + f32(reentry_i) * GOLDEN_RATIO_FRAC);
@@ -1075,12 +1161,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
             let step_t = exp(-sigma_t * dt);
             // Lit after the march (`lit_samples`): the luminance gains this weight times the
             // in-scattered radiance per unit sigma_s at t.
-            let lit = vec4(
+            var lit = vec4(
                 t,
                 transmittance * (1.0 - step_t) / max(sigma_t, 1e-9) * sigma_s,
-                view_od_in_cloud + 0.5 * sigma_t * dt,
+                view_od_in_cloud + cloud_step_scatter_od(sigma_t * dt),
                 density,
             );
+            // An entry from empty space beyond the near field: flagged (negative view optical
+            // depth) for the lighting loop to move it to the surface (CLOUD_ENTRY_REFINE_START_M).
+            @if(!ATM_DBG_NO_ENTRY_REFINE) {
+                if (view_od_in_cloud == 0.0 && t > CLOUD_ENTRY_REFINE_START_M) { lit.z = -lit.z; }
+            }
             if (n_lit < CLOUD_LIT_SAMPLES) {
                 lit_samples[n_lit][li] = lit;
                 n_lit += 1u;
@@ -1088,10 +1179,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                 // Beyond the list (~1 % of rays): merged into the last kept sample, which moves
                 // to their weight-averaged distance, view optical depth and density, so the
                 // far side of a deep cloud is not lit at the 6th sample's point (review 2g).
+                // A merged sample is no entry (its view optical depth unflagged).
                 let last = lit_samples[CLOUD_LIT_SAMPLES - 1u][li];
                 let wy = last.y + lit.y;
                 let a = select(0.0, lit.y / wy, wy > 0.0);
-                lit_samples[CLOUD_LIT_SAMPLES - 1u][li] = vec4(mix(last.x, lit.x, a), wy, mix(last.z, lit.z, a), mix(last.w, lit.w, a));
+                lit_samples[CLOUD_LIT_SAMPLES - 1u][li] = vec4(mix(last.x, lit.x, a), wy, mix(abs(last.z), abs(lit.z), a), mix(last.w, lit.w, a));
             }
             let w = transmittance * (1.0 - step_t);
             depth_sum += w * t;
@@ -1107,9 +1199,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         // half the steps for ~1 lit sample per ray), and its registers sized the whole loop.
         for (var lit_i = 0u; lit_i < n_lit; lit_i++) {
             let lit = lit_samples[lit_i][li];
-            let t = lit.x;
+            var t = lit.x;
+            var tau_view = lit.z;
+            if (tau_view < 0.0) {
+                tau_view = -tau_view;
+                t = cloud_refine_entry(ray_origin, ray_dir, t, lit.w * sigma_t_unit, tau_view);
+            }
             let p = ray_origin + ray_dir * t;
-            let lighting = cloud_sample_lighting(p, ray_dir, lit.z, cloud_mip_from_distance(t),
+            let lighting = cloud_sample_lighting(p, ray_dir, tau_view, cloud_mip_from_distance(t),
                 sigma_s_unit, sigma_t_unit, sky_irr, tap_jitter, lit_i, CLOUD_LIGHT_FULL, lit.w);
             @if(ATM_DBG_OUT_SUN_OD || ATM_DBG_OUT_SUN_TAU) {
                 if (dbg_sun.x < 0.0) { dbg_sun = lighting.dbg; }
@@ -1138,6 +1235,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         var lum = luminance;
         var haze_on = true;
         @if(CLOUD_NO_HAZE) { haze_on = false; }
+        // CloudIsolation: the clouds alone, no aerial perspective in front of them.
+        @if(CLOUD_ISOLATE) { haze_on = false; }
         if (haze_on && transmittance < 0.999 && weighted_depth > 0.0) {
             let j = fract(jitter + f32(view.frame_count % 64u) * 0.61803398875);
             var t_ap = sample_transmittance_lut_segment(r, mu, weighted_depth);

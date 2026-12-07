@@ -226,7 +226,10 @@ mod tests {
             assert_eq!(u32_at(12), 97);
             assert_eq!(u32_at(20) as usize, CLOUD_PROFILE_HEIGHT_RES);
             assert_eq!(u32_at(24) as usize, CLOUD_PROFILE_TYPE_RES);
-            assert_eq!(texels.len(), 8 * CLOUD_PROFILE_HEIGHT_RES * CLOUD_PROFILE_TYPE_RES);
+            assert_eq!(
+                texels.len(),
+                8 * CLOUD_PROFILE_HEIGHT_RES * CLOUD_PROFILE_TYPE_RES
+            );
         }
     }
 

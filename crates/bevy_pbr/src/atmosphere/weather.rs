@@ -142,7 +142,10 @@ pub fn extract_cloud_influences(
 /// arithmetic over the influences in order, each mixing `mode(base, value)` with the base by a
 /// weight in [0, 1] (so the result lies between the two), clamped to >= 1 as the shader does.
 /// Influences that set no droplet number leave it alone.
-pub fn droplet_number_max<'a>(default: f32, influences: impl Iterator<Item = &'a CloudInfluence>) -> f32 {
+pub fn droplet_number_max<'a>(
+    default: f32,
+    influences: impl Iterator<Item = &'a CloudInfluence>,
+) -> f32 {
     let (mut lo, mut hi) = (default, default);
     for i in influences {
         let Some(v) = i.values.droplet_number else {
@@ -220,8 +223,18 @@ pub fn weather_window_params(
         ];
         let blend = influence.blend as u32;
         words.extend_from_slice(&[c.x, c.z, axis.x, axis.y]);
-        words.extend_from_slice(&[half.x.max(1.0), half.y.max(1.0), influence.feather.max(0.0), f32::from_bits(shape)]);
-        words.extend_from_slice(&[f32::from_bits(blend), influence.opacity.clamp(0.0, 1.0), f32::from_bits(mask), 0.0]);
+        words.extend_from_slice(&[
+            half.x.max(1.0),
+            half.y.max(1.0),
+            influence.feather.max(0.0),
+            f32::from_bits(shape),
+        ]);
+        words.extend_from_slice(&[
+            f32::from_bits(blend),
+            influence.opacity.clamp(0.0, 1.0),
+            f32::from_bits(mask),
+            0.0,
+        ]);
         words.extend_from_slice(&art);
         words.extend_from_slice(&phys);
     }

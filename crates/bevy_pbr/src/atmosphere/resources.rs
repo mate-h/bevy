@@ -1,9 +1,11 @@
 use crate::{
-    detail_noise::DetailNoiseTexture, fbm_noise::FbmNoiseTexture,
+    detail_noise::DetailNoiseTexture,
+    fbm_noise::FbmNoiseTexture,
     light_probe::generate::{EnvironmentMapSh, EnvironmentMapShBuffers},
-    perlin_worley_noise::PerlinWorleyNoiseTexture, Bluenoise, ExtractedAtmosphere,
-    ExtractedDirectionalLight, GpuCloudLayers, GpuLights, GpuScatteringMedium, LightMeta,
-    LinearSampler, ScatteringMediumSampler, ShadowSamplers, ViewShadowBindings,
+    perlin_worley_noise::PerlinWorleyNoiseTexture,
+    Bluenoise, ExtractedAtmosphere, ExtractedDirectionalLight, GpuCloudLayers, GpuLights,
+    GpuScatteringMedium, LightMeta, LinearSampler, ScatteringMediumSampler, ShadowSamplers,
+    ViewShadowBindings,
 };
 use bevy_asset::{load_embedded_asset, AssetId, Handle};
 use bevy_camera::{Camera, Camera3d, MainPassResolutionOverride};
@@ -50,6 +52,9 @@ pub(crate) const CLOUD_SUN_OD_RES_XY: u32 = 256;
 pub(crate) const CLOUD_SUN_OD_RES_Z: u32 = CLOUD_FIELD_RES_Z;
 /// Frames the grid's rebuild is spread over (Nubis Cubed: 8).
 pub(crate) const CLOUD_SUN_OD_CYCLE: u32 = 8;
+/// Largest sun optical-depth volume of the voxel cloud's box (`cloud_field.wesl` `voxel_sun_od`,
+/// [`voxel_sun_od_resolution`]).
+pub(crate) const CLOUD_VOXEL_SUN_OD_MAX: [u32; 3] = [128, 64, 128];
 /// Horizontal extent of the cloud field grid (m; `clouds.wesl` CLOUD_FIELD_EXTENT_M).
 pub(crate) const CLOUD_FIELD_EXTENT_M: f32 = 24_000.0;
 /// Far empty-space grid (must match `clouds.wesl` CLOUD_FAR_GRID_*): horizontal cells, vertical
@@ -210,6 +215,9 @@ pub(crate) struct AtmosphereBindGroupLayouts {
     /// Sun optical-depth grid pass (`cloud_field.wesl` sun_od): the field's extinction volume
     /// (filterable), the light, the grid buffer being built and the cycle's build cell.
     pub cloud_sun_od: BindGroupLayoutDescriptor,
+    /// Sun optical-depth volume of the voxel cloud's box (`cloud_field.wesl` `voxel_sun_od`): the
+    /// procedural density's inputs, the light and the volume being built.
+    pub cloud_voxel_sun_od: BindGroupLayoutDescriptor,
     /// Near-field froxel passes (`volumetrics.wesl`): material, shadow, scattering, integrate.
     pub volumetrics_material: BindGroupLayoutDescriptor,
     pub volumetrics_shadow: BindGroupLayoutDescriptor,
@@ -498,7 +506,6 @@ impl AtmosphereBindGroupLayouts {
             ),
         );
 
-
         // Cloud shadow temporal filter.
         // Reads: traced output (storage), history (sampled)
         // Writes: output (storage)
@@ -602,6 +609,12 @@ impl AtmosphereBindGroupLayouts {
                         69,
                         texture_3d(TextureSampleType::Float { filterable: true }),
                     ),
+                    // Sun optical-depth volume of the voxel cloud's box, the published buffer
+                    // (`cloud_field.wesl` `voxel_sun_od`, CLOUD_VOXEL_SUN_OD).
+                    (
+                        89,
+                        texture_3d(TextureSampleType::Float { filterable: true }),
+                    ),
                 )),
             )
         };
@@ -681,22 +694,27 @@ impl AtmosphereBindGroupLayouts {
                     (8, texture_2d(TextureSampleType::default())), // transmittance
                     (9, texture_2d(TextureSampleType::default())), // multiscattering
                     (12, sampler(SamplerBindingType::Filtering)),
-                    (70, uniform_buffer::<super::volumetrics::GpuVolumetricsParams>(false)),
+                    (
+                        70,
+                        uniform_buffer::<super::volumetrics::GpuVolumetricsParams>(false),
+                    ),
                 ),
             )
             .extend_with_indices(directional_shadow_layout_entries())
             .extend_with_indices(cloud_layout_entries())
         };
-        let volume_out = || {
-            texture_storage_3d(TextureFormat::Rgba16Float, StorageTextureAccess::WriteOnly)
-        };
+        let volume_out =
+            || texture_storage_3d(TextureFormat::Rgba16Float, StorageTextureAccess::WriteOnly);
         let volume_in = || texture_3d(TextureSampleType::Float { filterable: true });
         let cluster_storage = BufferBindingType::Storage { read_only: true };
         let volumetrics_material = BindGroupLayoutDescriptor::new(
             "volumetrics_material_bind_group_layout",
             &volumetrics_entries().extend_with_indices((
                 (71, volume_out()),
-                (81, uniform_buffer::<super::volumetrics::GpuFogVolumes>(false)),
+                (
+                    81,
+                    uniform_buffer::<super::volumetrics::GpuFogVolumes>(false),
+                ),
                 (82, volume_out()),
             )),
         );
@@ -726,30 +744,34 @@ impl AtmosphereBindGroupLayouts {
                     85,
                     storage_buffer_read_only_sized(
                         false,
-                        Some(crate::ViewClusterBindings::min_size_clusterable_object_index_lists(
-                            cluster_storage,
-                        )),
+                        Some(
+                            crate::ViewClusterBindings::min_size_clusterable_object_index_lists(
+                                cluster_storage,
+                            ),
+                        ),
                     ),
                 ),
                 (
                     86,
                     storage_buffer_read_only_sized(
                         false,
-                        Some(crate::ViewClusterBindings::min_size_cluster_offsets_and_counts(
-                            cluster_storage,
-                        )),
+                        Some(
+                            crate::ViewClusterBindings::min_size_cluster_offsets_and_counts(
+                                cluster_storage,
+                            ),
+                        ),
                     ),
                 ),
                 (87, texture_cube_array(TextureSampleType::Depth)),
                 // The ground-skylight column map (`cloud_ground_sky`, the haze's binding 63): the
                 // local cloud occlusion of the sky ambient.
-                (63, texture_2d(TextureSampleType::Float { filterable: true })),
+                (
+                    63,
+                    texture_2d(TextureSampleType::Float { filterable: true }),
+                ),
                 // The view's sky harmonics (`EnvironmentMapSh`, `light_probe/generate.rs`; the
                 // zero-filled `SkyShFallbackBuffer` without a probe): the sky ambient.
-                (
-                    88,
-                    storage_buffer_read_only::<crate::generate::EnvironmentMapSh>(false),
-                ),
+                (88, storage_buffer_read_only::<EnvironmentMapSh>(false)),
             )),
         );
         let volumetrics_integrate = BindGroupLayoutDescriptor::new(
@@ -849,6 +871,70 @@ impl AtmosphereBindGroupLayouts {
                     ),
                 ),
             ),
+            cloud_voxel_sun_od: BindGroupLayoutDescriptor::new(
+                "cloud_voxel_sun_od_bind_group_layout",
+                &BindGroupLayoutEntries::with_indices(
+                    ShaderStages::COMPUTE,
+                    (
+                        (0, uniform_buffer::<GpuAtmosphere>(true)),
+                        (1, uniform_buffer::<GpuAtmosphereSettings>(true)),
+                        (3, uniform_buffer::<ViewUniform>(true)),
+                        (4, uniform_buffer::<GpuLights>(true)),
+                        (12, sampler(SamplerBindingType::Filtering)),
+                        (20, uniform_buffer::<GpuCloudLayers>(true)),
+                        // The procedural density's inputs, as the shadow map's layout binds
+                        // them: weather noise + sampler, shape, detail, profile, scheme noise,
+                        // weather windows, voxel cloud + sampler.
+                        (
+                            21,
+                            texture_2d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (22, sampler(SamplerBindingType::Filtering)),
+                        (
+                            24,
+                            texture_3d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        // STBN: the march's phase per voxel.
+                        (
+                            25,
+                            texture_2d_array(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (
+                            33,
+                            texture_3d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (
+                            34,
+                            texture_2d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (
+                            35,
+                            texture_3d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (
+                            36,
+                            texture_2d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (
+                            37,
+                            texture_2d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (
+                            64,
+                            texture_3d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (65, sampler(SamplerBindingType::Filtering)),
+                        // The volume being built.
+                        (
+                            90,
+                            texture_storage_3d(
+                                TextureFormat::Rgba16Float,
+                                StorageTextureAccess::WriteOnly,
+                            ),
+                        ),
+                    ),
+                ),
+            ),
             cloud_field_edt: BindGroupLayoutDescriptor::new(
                 "cloud_field_edt_bind_group_layout",
                 &BindGroupLayoutEntries::with_indices(
@@ -917,10 +1003,7 @@ impl AtmosphereBindGroupLayouts {
                         (4, uniform_buffer::<GpuLights>(true)),
                         // Transmittance LUT + sampler: the sun's irradiance on the ground under
                         // the cloud base (CLOUD_SKY_SH_BOUNDARY).
-                        (
-                            8,
-                            texture_2d(TextureSampleType::Float { filterable: true }),
-                        ),
+                        (8, texture_2d(TextureSampleType::Float { filterable: true })),
                         (
                             10,
                             texture_2d(TextureSampleType::Float { filterable: true }),
@@ -1128,18 +1211,31 @@ pub(super) fn prepare_clouds_temporal_params(
             textures.clouds_history.texture.id(),
             textures.haze_history_inscattering.texture.id(),
         );
-        let (prev_clip_from_world, history_valid, prev_offset, prev_cirrus_offset, prev_exposure, prev_jitter_ndc) =
-            match previous.get(&view.retained_view_entity) {
-                Some(prev) if history_written => (
-                    prev.clip_from_world,
-                    1,
-                    prev.offset,
-                    prev.cirrus_offset,
-                    prev.exposure,
-                    prev.jitter_ndc,
-                ),
-                _ => (clip_from_world, 0, offset, cirrus_offset, exposure, jitter_ndc),
-            };
+        let (
+            prev_clip_from_world,
+            history_valid,
+            prev_offset,
+            prev_cirrus_offset,
+            prev_exposure,
+            prev_jitter_ndc,
+        ) = match previous.get(&view.retained_view_entity) {
+            Some(prev) if history_written => (
+                prev.clip_from_world,
+                1,
+                prev.offset,
+                prev.cirrus_offset,
+                prev.exposure,
+                prev.jitter_ndc,
+            ),
+            _ => (
+                clip_from_world,
+                0,
+                offset,
+                cirrus_offset,
+                exposure,
+                jitter_ndc,
+            ),
+        };
         let motion = offset - prev_offset;
         let cirrus_motion = cirrus_offset - prev_cirrus_offset;
         let mut buffer = UniformBuffer::from(CloudsTemporalParams {
@@ -1331,9 +1427,15 @@ impl FromWorld for RenderSkyBindGroupLayouts {
             &base_entries(texture_2d(TextureSampleType::Depth))
                 .extend_with_indices(cloud_layout_entries())
                 .extend_with_indices((
-                    (50, texture_2d(TextureSampleType::Float { filterable: true })),
+                    (
+                        50,
+                        texture_2d(TextureSampleType::Float { filterable: true }),
+                    ),
                     (52, uniform_buffer::<CloudsTemporalParams>(false)),
-                    (63, texture_2d(TextureSampleType::Float { filterable: true })),
+                    (
+                        63,
+                        texture_2d(TextureSampleType::Float { filterable: true }),
+                    ),
                 )),
         );
         // - haze resolve: base + haze history (2) + this frame's checkerboard march (2) = 12
@@ -1342,8 +1444,14 @@ impl FromWorld for RenderSkyBindGroupLayouts {
             &base_entries(texture_2d(TextureSampleType::Depth))
                 .extend_with_indices(haze_entries())
                 .extend_with_indices((
-                    (53, texture_2d(TextureSampleType::Float { filterable: true })),
-                    (54, texture_2d(TextureSampleType::Float { filterable: true })),
+                    (
+                        53,
+                        texture_2d(TextureSampleType::Float { filterable: true }),
+                    ),
+                    (
+                        54,
+                        texture_2d(TextureSampleType::Float { filterable: true }),
+                    ),
                 )),
         );
         let render_sky_msaa_clouds = BindGroupLayoutDescriptor::new(
@@ -1361,9 +1469,18 @@ impl FromWorld for RenderSkyBindGroupLayouts {
                 .extend_with_indices(cloud_pass_output_entries())
                 .extend_with_indices(haze_entries())
                 .extend_with_indices((
-                    (25, texture_2d_array(TextureSampleType::Float { filterable: true })),
-                    (70, uniform_buffer::<super::volumetrics::GpuVolumetricsParams>(false)),
-                    (76, texture_3d(TextureSampleType::Float { filterable: true })),
+                    (
+                        25,
+                        texture_2d_array(TextureSampleType::Float { filterable: true }),
+                    ),
+                    (
+                        70,
+                        uniform_buffer::<super::volumetrics::GpuVolumetricsParams>(false),
+                    ),
+                    (
+                        76,
+                        texture_3d(TextureSampleType::Float { filterable: true }),
+                    ),
                 )),
         );
         let render_sky_haze_froxels = BindGroupLayoutDescriptor::new(
@@ -1371,10 +1488,19 @@ impl FromWorld for RenderSkyBindGroupLayouts {
             &base_entries(texture_2d(TextureSampleType::Depth))
                 .extend_with_indices(cloud_layout_entries())
                 .extend_with_indices((
-                    (50, texture_2d(TextureSampleType::Float { filterable: true })),
+                    (
+                        50,
+                        texture_2d(TextureSampleType::Float { filterable: true }),
+                    ),
                     (52, uniform_buffer::<CloudsTemporalParams>(false)),
-                    (63, texture_2d(TextureSampleType::Float { filterable: true })),
-                    (70, uniform_buffer::<super::volumetrics::GpuVolumetricsParams>(false)),
+                    (
+                        63,
+                        texture_2d(TextureSampleType::Float { filterable: true }),
+                    ),
+                    (
+                        70,
+                        uniform_buffer::<super::volumetrics::GpuVolumetricsParams>(false),
+                    ),
                 )),
         );
 
@@ -1448,6 +1574,10 @@ pub(crate) struct AtmosphereLutPipelines {
     pub clouds_raymarch: CachedComputePipelineId,
     /// `clouds_raymarch` for MSAA views (multisampled scene depth).
     pub clouds_raymarch_msaa: CachedComputePipelineId,
+    /// `clouds_raymarch` and its MSAA variant for [`CloudIsolation`](super::CloudIsolation)
+    /// views (`CLOUD_ISOLATE`: no aerial perspective in front of the clouds).
+    pub clouds_raymarch_isolate: CachedComputePipelineId,
+    pub clouds_raymarch_msaa_isolate: CachedComputePipelineId,
     pub clouds_reconstruct: CachedComputePipelineId,
     pub cloud_field_init: CachedComputePipelineId,
     pub cloud_far_grid: CachedComputePipelineId,
@@ -1459,6 +1589,8 @@ pub(crate) struct AtmosphereLutPipelines {
     pub cloud_field_escape: CachedComputePipelineId,
     /// Sun optical-depth grid (`cloud_field.wesl` sun_od, the shadow map's layout).
     pub cloud_sun_od: CachedComputePipelineId,
+    /// Sun optical-depth volume of the voxel cloud's box (`cloud_field.wesl` `voxel_sun_od`).
+    pub cloud_voxel_sun_od: CachedComputePipelineId,
     pub weather_window: CachedComputePipelineId,
     pub cloud_shadow_mips: CachedComputePipelineId,
     /// Diffusion solve: source, red and black SOR sweeps, publish, reset (`cloud_field.wesl`).
@@ -1583,46 +1715,55 @@ impl FromWorld for AtmosphereLutPipelines {
                 ..default()
             });
 
-        let clouds_raymarch = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-            label: Some("clouds_raymarch_pipeline".into()),
-            layout: vec![layouts.clouds_raymarch.clone()],
-            shader: load_embedded_asset!(world, "clouds_raymarch.wesl"),
-            shader_defs: vec![
-                "CLOUDS_ENABLED".into(),
-                "CLOUD_SHADOW_SIMPLE_SAMPLING".into(),
-                "ATMOSPHERE_NO_SHADOW_MAPS".into(),
-                "CLOUD_FIELD_BOUND".into(),
-            ]
-            .into_iter()
-            .chain(cloud_reference_def())
-            .chain(cloud_term_defs())
-            .chain(cloud_sky_sh_defs())
-            .chain(cloud_sun_od_defs())
-            .chain(atm_dbg_defs())
-            .collect(),
-            ..default()
-        });
-        let clouds_raymarch_msaa =
-            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-                label: Some("clouds_raymarch_msaa_pipeline".into()),
-                layout: vec![layouts.clouds_raymarch_msaa.clone()],
-                shader: load_embedded_asset!(world, "clouds_raymarch.wesl"),
-                shader_defs: vec![
-                    "CLOUDS_ENABLED".into(),
-                    "CLOUD_SHADOW_SIMPLE_SAMPLING".into(),
-                    "ATMOSPHERE_NO_SHADOW_MAPS".into(),
-                    "CLOUD_FIELD_BOUND".into(),
-                    "MULTISAMPLED_DEPTH".into(),
-                ]
-                .into_iter()
-                .chain(cloud_reference_def())
-                .chain(cloud_term_defs())
-                .chain(cloud_sky_sh_defs())
-                .chain(cloud_sun_od_defs())
-                .chain(atm_dbg_defs())
-                .collect(),
-                ..default()
-            });
+        let clouds_raymarch_pipeline =
+            |label: &'static str, layout: &BindGroupLayoutDescriptor, msaa: bool, isolate: bool| {
+                pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                    label: Some(label.into()),
+                    layout: vec![layout.clone()],
+                    shader: load_embedded_asset!(world, "clouds_raymarch.wesl"),
+                    shader_defs: vec![
+                        "CLOUDS_ENABLED".into(),
+                        "CLOUD_SHADOW_SIMPLE_SAMPLING".into(),
+                        "ATMOSPHERE_NO_SHADOW_MAPS".into(),
+                        "CLOUD_FIELD_BOUND".into(),
+                    ]
+                    .into_iter()
+                    .chain(msaa.then(|| "MULTISAMPLED_DEPTH".into()))
+                    .chain(isolate.then(|| "CLOUD_ISOLATE".into()))
+                    .chain(cloud_reference_def())
+                    .chain(cloud_term_defs())
+                    .chain(cloud_sky_sh_defs())
+                    .chain(cloud_sun_od_defs())
+                    .chain(cloud_voxel_sun_od_defs())
+                    .chain(atm_dbg_defs())
+                    .collect(),
+                    ..default()
+                })
+            };
+        let clouds_raymarch = clouds_raymarch_pipeline(
+            "clouds_raymarch_pipeline",
+            &layouts.clouds_raymarch,
+            false,
+            false,
+        );
+        let clouds_raymarch_msaa = clouds_raymarch_pipeline(
+            "clouds_raymarch_msaa_pipeline",
+            &layouts.clouds_raymarch_msaa,
+            true,
+            false,
+        );
+        let clouds_raymarch_isolate = clouds_raymarch_pipeline(
+            "clouds_raymarch_isolate_pipeline",
+            &layouts.clouds_raymarch,
+            false,
+            true,
+        );
+        let clouds_raymarch_msaa_isolate = clouds_raymarch_pipeline(
+            "clouds_raymarch_msaa_isolate_pipeline",
+            &layouts.clouds_raymarch_msaa,
+            true,
+            true,
+        );
 
         let clouds_reconstruct = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some("clouds_reconstruct_pipeline".into()),
@@ -1647,6 +1788,22 @@ impl FromWorld for AtmosphereLutPipelines {
                     ..default()
                 })
             };
+        // The sun optical-depth passes: the global grid skips the voxel cloud's box where the
+        // box has its own volume (CLOUD_VOXEL_SUN_OD).
+        let sun_od_field =
+            |label: &'static str, layout: &BindGroupLayoutDescriptor, entry: &'static str| {
+                pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                    label: Some(label.into()),
+                    layout: vec![layout.clone()],
+                    shader: load_embedded_asset!(world, "cloud_field.wesl"),
+                    entry_point: Some(entry.into()),
+                    shader_defs: cloud_voxel_sun_od_defs()
+                        .into_iter()
+                        .chain(atm_dbg_defs())
+                        .collect(),
+                    ..default()
+                })
+            };
 
         Self {
             transmittance_lut,
@@ -1660,6 +1817,8 @@ impl FromWorld for AtmosphereLutPipelines {
             cloud_shadow_temporal,
             clouds_raymarch,
             clouds_raymarch_msaa,
+            clouds_raymarch_isolate,
+            clouds_raymarch_msaa_isolate,
             clouds_reconstruct,
             cloud_field_init: field(
                 "cloud_field_init_pipeline",
@@ -1671,10 +1830,11 @@ impl FromWorld for AtmosphereLutPipelines {
                 &layouts.cloud_shadow_map,
                 "far_grid",
             ),
-            cloud_sun_od: field(
-                "cloud_sun_od_pipeline",
-                &layouts.cloud_sun_od,
-                "sun_od",
+            cloud_sun_od: sun_od_field("cloud_sun_od_pipeline", &layouts.cloud_sun_od, "sun_od"),
+            cloud_voxel_sun_od: sun_od_field(
+                "cloud_voxel_sun_od_pipeline",
+                &layouts.cloud_voxel_sun_od,
+                "voxel_sun_od",
             ),
             cloud_column_map,
             cloud_ground_sky,
@@ -1741,10 +1901,22 @@ impl FromWorld for AtmosphereLutPipelines {
             // The cloud defs: the shadow-map lookup, STBN and the cloud layer (the above-clouds
             // test) are bound; clouds themselves are not in the grid (Phase 1).
             volumetrics: [
-                ("material", "VOLUMETRICS_MATERIAL", &layouts.volumetrics_material),
+                (
+                    "material",
+                    "VOLUMETRICS_MATERIAL",
+                    &layouts.volumetrics_material,
+                ),
                 ("shadow", "VOLUMETRICS_SHADOW", &layouts.volumetrics_shadow),
-                ("scattering", "VOLUMETRICS_SCATTERING", &layouts.volumetrics_scattering),
-                ("integrate", "VOLUMETRICS_INTEGRATE", &layouts.volumetrics_integrate),
+                (
+                    "scattering",
+                    "VOLUMETRICS_SCATTERING",
+                    &layouts.volumetrics_scattering,
+                ),
+                (
+                    "integrate",
+                    "VOLUMETRICS_INTEGRATE",
+                    &layouts.volumetrics_integrate,
+                ),
             ]
             .map(|(entry, def, layout)| {
                 pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
@@ -1791,6 +1963,9 @@ pub(crate) struct RenderSkyPipelineKey {
     /// Near-field froxel volumetrics (`VOLUMETRICS_FROXELS`, `volumetrics.rs`): the composite
     /// applies the integrated volume and the haze prepass covers only the far field.
     pub froxels: bool,
+    /// [`CloudIsolation`](super::CloudIsolation) (`CLOUD_ISOLATE`): the composite writes the
+    /// clouds alone over black.
+    pub isolate: bool,
 }
 
 impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
@@ -1813,6 +1988,9 @@ impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
             // Clouds come from the dedicated `clouds_raymarch` pass, not `raymarch_atmosphere`.
             shader_defs.push("CLOUD_PASS".into());
             shader_defs.extend(cloud_reference_def());
+            if key.isolate {
+                shader_defs.push("CLOUD_ISOLATE".into());
+            }
             // The atmosphere march at half resolution (prepass) + depth-aware upsample.
             if key.msaa_samples == 1 {
                 shader_defs.push("SKY_HAZE_HALF_RES".into());
@@ -1855,7 +2033,11 @@ impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
                 )
             } else {
                 shader_defs.push("CLOUD_COLUMN_MAP".into());
-                ("render_sky_haze_pipeline", self.render_sky_haze.clone(), "haze")
+                (
+                    "render_sky_haze_pipeline",
+                    self.render_sky_haze.clone(),
+                    "haze",
+                )
             };
             return RenderPipelineDescriptor {
                 label: Some(label.into()),
@@ -1920,6 +2102,7 @@ pub(super) fn queue_render_sky_pipelines(
             &Msaa,
             Option<&GpuCloudLayers>,
             Option<&super::volumetrics::VolumetricsSettings>,
+            bevy_ecs::query::Has<super::CloudIsolation>,
         ),
         (With<Camera>, With<ExtractedAtmosphere>),
     >,
@@ -1929,7 +2112,7 @@ pub(super) fn queue_render_sky_pipelines(
     render_device: Res<RenderDevice>,
     mut commands: Commands,
 ) {
-    for (entity, msaa, cloud_layer, volumetrics) in &views {
+    for (entity, msaa, cloud_layer, volumetrics, isolate) in &views {
         // The froxel grid runs on the half-res haze path of views with clouds (`volumetrics.rs`).
         let froxels = volumetrics.is_some_and(|v| v.runs(cloud_layer.is_some(), msaa.samples()));
         let id = specializer.specialize(
@@ -1944,6 +2127,8 @@ pub(super) fn queue_render_sky_pipelines(
                 haze_prepass: false,
                 haze_resolve: false,
                 froxels,
+                // Only the composite of views with clouds reads it.
+                isolate: isolate && cloud_layer.is_some(),
             },
         );
         commands.entity(entity).insert(RenderSkyPipelineId(id));
@@ -1955,6 +2140,7 @@ pub(super) fn queue_render_sky_pipelines(
                 haze_prepass: true,
                 haze_resolve,
                 froxels: froxels && !haze_resolve,
+                isolate: false,
             };
             let march = specializer.specialize(&pipeline_cache, &layouts, haze_key(false));
             let resolve = specializer.specialize(&pipeline_cache, &layouts, haze_key(true));
@@ -2019,6 +2205,12 @@ pub struct AtmosphereTextures {
     pub cloud_sun_od_a: CachedTexture,
     pub cloud_sun_od_b: CachedTexture,
     pub cloud_sun_od_state: CachedTexture,
+    /// Sun optical-depth volume of the voxel cloud's box (`cloud_field.wesl` `voxel_sun_od`),
+    /// double-buffered like the global grid (`PerViewLutState::voxel_sun_od_front_b`). Sized
+    /// from the voxel cloud's texture ([`voxel_sun_od_resolution`]); 1x1x1 without one, before
+    /// it has loaded, or when off ([`cloud_voxel_sun_od_enabled`]).
+    pub cloud_voxel_sun_od_a: CachedTexture,
+    pub cloud_voxel_sun_od_b: CachedTexture,
     /// Far empty-space grid (`cloud_field.wesl` far_grid): per cell (occupied, world cell tag).
     pub cloud_far_grid: CachedTexture,
     /// Vertical cloud optical depth over the ground around the camera (`cloud_shadow_map.wesl`
@@ -2075,8 +2267,18 @@ pub(super) fn prepare_atmosphere_textures(
     render_device: Res<RenderDevice>,
     mut store: bevy_ecs::system::Local<HashMap<RetainedViewEntity, ViewTextureStore>>,
     frame_count: Res<FrameCount>,
+    (extracted_voxel, render_images): (
+        Res<super::voxel_cloud::ExtractedVoxelCloud>,
+        Res<RenderAssets<GpuImage>>,
+    ),
     mut commands: Commands,
 ) {
+    // The voxel cloud's sun optical-depth volume follows its texture's voxels.
+    let voxel_sun_od_size = extracted_voxel
+        .image
+        .and_then(|id| render_images.get(id))
+        .filter(|gpu| gpu.texture.dimension() == TextureDimension::D3)
+        .map(|gpu| voxel_sun_od_resolution(gpu.texture.size()));
     // Each view owns its textures (keyed by retained view entity): the LUTs, the cloud field,
     // the shadow map and the ping-pong histories persist across frames and must stay with
     // their view. `TextureCache` hands out the first free texture of a descriptor, so
@@ -2238,6 +2440,24 @@ pub(super) fn prepare_atmosphere_textures(
                 depth_or_array_layers: 1,
             },
             TextureFormat::R32Float,
+        );
+        // The voxel cloud box's volume (`sun_od_tex`'s 1x1x1 when the global grid is off).
+        let voxel_size = voxel_sun_od_size
+            .filter(|_| has_clouds && cloud_voxel_sun_od_enabled())
+            .unwrap_or(Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            });
+        let cloud_voxel_sun_od_a = sun_od_tex(
+            "cloud_voxel_sun_od_a",
+            voxel_size,
+            TextureFormat::Rgba16Float,
+        );
+        let cloud_voxel_sun_od_b = sun_od_tex(
+            "cloud_voxel_sun_od_b",
+            voxel_size,
+            TextureFormat::Rgba16Float,
         );
         // Escape probability at half the horizontal resolution (`cloud_field.wesl` escape).
         let cloud_field_esc = textures.get(TextureDescriptor {
@@ -2602,6 +2822,8 @@ pub(super) fn prepare_atmosphere_textures(
                 cloud_sun_od_a,
                 cloud_sun_od_b,
                 cloud_sun_od_state,
+                cloud_voxel_sun_od_a,
+                cloud_voxel_sun_od_b,
                 cloud_far_grid,
                 cloud_column_map,
                 cloud_ground_sky,
@@ -2820,6 +3042,10 @@ pub(crate) struct AtmosphereBindGroups {
     /// the front buffer]. The front one serves a view's first, full build, which the cloud pass
     /// reads in the same frame. Dynamic offsets: atmosphere, settings, view, lights, cloud layer.
     pub cloud_sun_od: Option<[BindGroup; 2]>,
+    /// Sun optical-depth volume of the voxel cloud's box (`cloud_field.wesl` `voxel_sun_od`):
+    /// [writes the back buffer, writes the front buffer], as `cloud_sun_od`. Dynamic offsets:
+    /// atmosphere, settings, view, lights, cloud layer.
+    pub cloud_voxel_sun_od: Option<[BindGroup; 2]>,
     /// Temporal filter bind group; present when cloud_shadow_temporal_enabled.
     pub cloud_shadow_temporal: Option<BindGroup>,
     pub render_sky_clouds: Option<BindGroup>,
@@ -3206,22 +3432,21 @@ pub(super) fn prepare_atmosphere_bind_groups(
     render_device: Res<RenderDevice>,
     layouts: Res<AtmosphereBindGroupLayouts>,
     render_sky_layouts: Res<RenderSkyBindGroupLayouts>,
-    (
-        atmosphere_sampler,
-        cloud_noise_sampler,
-        shadow_samplers,
-        voxel_sampler,
-        sh_buffers,
-        sky_sh_fallback,
-    ): (
+    (atmosphere_sampler, cloud_noise_sampler, shadow_samplers, voxel_sampler): (
         Res<LinearSampler>,
         Res<CloudNoiseSampler>,
         Res<ShadowSamplers>,
         Res<VoxelCloudSampler>,
-        Res<crate::generate::EnvironmentMapShBuffers>,
-        Res<super::volumetrics::SkyShFallbackBuffer>,
     ),
-    (bluenoise, render_images, fallback_image, extracted_voxel, fog_volumes_uniform, clusters, sky_sh): (
+    (
+        bluenoise,
+        render_images,
+        fallback_image,
+        extracted_voxel,
+        fog_volumes_uniform,
+        clusters,
+        sky_sh,
+    ): (
         Res<Bluenoise>,
         Res<RenderAssets<GpuImage>>,
         Res<FallbackImage>,
@@ -3243,7 +3468,13 @@ pub(super) fn prepare_atmosphere_bind_groups(
     gpu_media: Res<RenderAssets<GpuScatteringMedium>>,
     medium_sampler: Res<ScatteringMediumSampler>,
     pipeline_cache: Res<PipelineCache>,
-    (cloud_layer_uniforms, fbm_noise_texture, perlin_worley_noise_texture, detail_noise_texture, per_view): (
+    (
+        cloud_layer_uniforms,
+        fbm_noise_texture,
+        perlin_worley_noise_texture,
+        detail_noise_texture,
+        per_view,
+    ): (
         Res<ComponentUniforms<GpuCloudLayers>>,
         Res<FbmNoiseTexture>,
         Res<PerlinWorleyNoiseTexture>,
@@ -3441,12 +3672,15 @@ pub(super) fn prepare_atmosphere_bind_groups(
 
         // The map's passes write and read its top level as storage (a storage view holds one
         // mip); every lookup samples the whole mip chain through `default_view`.
-        let shadow_mip0 = textures.cloud_shadow_map.texture.create_view(&TextureViewDescriptor {
-            label: Some("cloud_shadow_map_mip0"),
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            ..default()
-        });
+        let shadow_mip0 = textures
+            .cloud_shadow_map
+            .texture
+            .create_view(&TextureViewDescriptor {
+                label: Some("cloud_shadow_map_mip0"),
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                ..default()
+            });
         // With the temporal pass the trace writes to tmp, which the pass blends into the map.
         let trace_storage = if temporal_enabled {
             &textures.cloud_shadow_map_tmp.default_view
@@ -3462,44 +3696,55 @@ pub(super) fn prepare_atmosphere_bind_groups(
         } else {
             (&textures.cloud_sun_od_a, &textures.cloud_sun_od_b)
         };
-        let cloud_density_bind_group = |label: &'static str,
-                                        trace_storage: &TextureView,
-                                        column_read: &TextureView| {
-            cloud_layer_binding.as_ref().map(|cloud_layer_binding| {
-            render_device.create_bind_group(
-                label,
-                &pipeline_cache.get_bind_group_layout(&layouts.cloud_shadow_map),
-                &BindGroupEntries::with_indices((
-                    (0, atmosphere_binding.clone()),
-                    (1, settings_binding.clone()),
-                    (2, transforms_binding.clone()),
-                    (3, view_binding.clone()),
-                    (4, lights_binding.clone()),
-                    (8, &textures.transmittance_lut.default_view),
-                    (10, &textures.sky_view_lut.default_view),
-                    (12, &atmosphere_sampler.0),
-                    (63, column_read),
-                    (20, cloud_layer_binding.clone()),
-                    (21, &fbm_noise_texture.texture.default_view),
-                    (22, &**cloud_noise_sampler),
-                    (64, voxel_view),
-                    (65, &**voxel_sampler),
-                    (24, &perlin_worley_noise_texture.texture.default_view),
-                    (25, stbn_view.as_ref()),
-                    (33, &detail_noise_texture.texture.default_view),
-                    (34, &fbm_noise_texture.profile.default_view),
-                    (35, &fbm_noise_texture.scheme_noise.default_view),
-                    (36, &textures.weather_window_art.default_view),
-                    (37, &textures.weather_window_physical.default_view),
-                    (13, trace_storage),
-                    (40, &textures.cloud_field_a.default_view),
-                    (45, &textures.cloud_field_ext.default_view),
-                    (49, &fbm_noise_texture.cirrus.default_view),
-                    (61, &textures.cloud_far_grid.default_view),
-                )),
-            )
-            })
-        };
+        let (voxel_sun_od_front, voxel_sun_od_back) =
+            if per_view.voxel_sun_od_front_b(view.retained_view_entity) {
+                (
+                    &textures.cloud_voxel_sun_od_b,
+                    &textures.cloud_voxel_sun_od_a,
+                )
+            } else {
+                (
+                    &textures.cloud_voxel_sun_od_a,
+                    &textures.cloud_voxel_sun_od_b,
+                )
+            };
+        let cloud_density_bind_group =
+            |label: &'static str, trace_storage: &TextureView, column_read: &TextureView| {
+                cloud_layer_binding.as_ref().map(|cloud_layer_binding| {
+                    render_device.create_bind_group(
+                        label,
+                        &pipeline_cache.get_bind_group_layout(&layouts.cloud_shadow_map),
+                        &BindGroupEntries::with_indices((
+                            (0, atmosphere_binding.clone()),
+                            (1, settings_binding.clone()),
+                            (2, transforms_binding.clone()),
+                            (3, view_binding.clone()),
+                            (4, lights_binding.clone()),
+                            (8, &textures.transmittance_lut.default_view),
+                            (10, &textures.sky_view_lut.default_view),
+                            (12, &atmosphere_sampler.0),
+                            (63, column_read),
+                            (20, cloud_layer_binding.clone()),
+                            (21, &fbm_noise_texture.texture.default_view),
+                            (22, &**cloud_noise_sampler),
+                            (64, voxel_view),
+                            (65, &**voxel_sampler),
+                            (24, &perlin_worley_noise_texture.texture.default_view),
+                            (25, stbn_view.as_ref()),
+                            (33, &detail_noise_texture.texture.default_view),
+                            (34, &fbm_noise_texture.profile.default_view),
+                            (35, &fbm_noise_texture.scheme_noise.default_view),
+                            (36, &textures.weather_window_art.default_view),
+                            (37, &textures.weather_window_physical.default_view),
+                            (13, trace_storage),
+                            (40, &textures.cloud_field_a.default_view),
+                            (45, &textures.cloud_field_ext.default_view),
+                            (49, &fbm_noise_texture.cirrus.default_view),
+                            (61, &textures.cloud_far_grid.default_view),
+                        )),
+                    )
+                })
+            };
         let cloud_shadow_map = cloud_density_bind_group(
             "cloud_shadow_map_bind_group",
             trace_storage,
@@ -3550,6 +3795,52 @@ pub(super) fn prepare_atmosphere_bind_groups(
                 [
                     group("cloud_sun_od_back_bind_group", &sun_od_back.default_view),
                     group("cloud_sun_od_front_bind_group", &sun_od_front.default_view),
+                ]
+            });
+        // Only with a voxel cloud whose volume is sized (`prepare_atmosphere_textures`).
+        let cloud_voxel_sun_od = cloud_layer_binding
+            .as_ref()
+            .filter(|_| {
+                cloud_voxel_sun_od_enabled()
+                    && cloud_layer.is_some_and(|c| c.voxel_enabled != 0)
+                    && textures.cloud_voxel_sun_od_a.texture.width() > 1
+            })
+            .map(|cloud_layer_binding| {
+                let group = |label: &'static str, write: &TextureView| {
+                    render_device.create_bind_group(
+                        label,
+                        &pipeline_cache.get_bind_group_layout(&layouts.cloud_voxel_sun_od),
+                        &BindGroupEntries::with_indices((
+                            (0, atmosphere_binding.clone()),
+                            (1, settings_binding.clone()),
+                            (3, view_binding.clone()),
+                            (4, lights_binding.clone()),
+                            (12, &atmosphere_sampler.0),
+                            (20, cloud_layer_binding.clone()),
+                            (21, &fbm_noise_texture.texture.default_view),
+                            (22, &**cloud_noise_sampler),
+                            (24, &perlin_worley_noise_texture.texture.default_view),
+                            (25, stbn_view.as_ref()),
+                            (33, &detail_noise_texture.texture.default_view),
+                            (34, &fbm_noise_texture.profile.default_view),
+                            (35, &fbm_noise_texture.scheme_noise.default_view),
+                            (36, &textures.weather_window_art.default_view),
+                            (37, &textures.weather_window_physical.default_view),
+                            (64, voxel_view),
+                            (65, &**voxel_sampler),
+                            (90, write),
+                        )),
+                    )
+                };
+                [
+                    group(
+                        "cloud_voxel_sun_od_back_bind_group",
+                        &voxel_sun_od_back.default_view,
+                    ),
+                    group(
+                        "cloud_voxel_sun_od_front_bind_group",
+                        &voxel_sun_od_front.default_view,
+                    ),
                 ]
             });
 
@@ -3660,16 +3951,19 @@ pub(super) fn prepare_atmosphere_bind_groups(
                     ))
                 };
                 if let Some(params) = froxel_params.clone() {
-                    return Some(render_device.create_bind_group(
-                        "render_sky_bind_group_clouds_froxels",
-                        &pipeline_cache
-                            .get_bind_group_layout(&render_sky_layouts.render_sky_clouds_froxels),
-                        &composite_entries().extend_with_indices((
-                            (25, stbn_view.as_ref()),
-                            (70, params),
-                            (76, &textures.volumetrics_integrated.default_view),
-                        )),
-                    ));
+                    return Some(
+                        render_device.create_bind_group(
+                            "render_sky_bind_group_clouds_froxels",
+                            &pipeline_cache.get_bind_group_layout(
+                                &render_sky_layouts.render_sky_clouds_froxels,
+                            ),
+                            &composite_entries().extend_with_indices((
+                                (25, stbn_view.as_ref()),
+                                (70, params),
+                                (76, &textures.volumetrics_integrated.default_view),
+                            )),
+                        ),
+                    );
                 }
                 Some(render_device.create_bind_group(
                     "render_sky_bind_group_clouds",
@@ -3767,16 +4061,17 @@ pub(super) fn prepare_atmosphere_bind_groups(
             .zip(cloud_layer_binding.as_ref())
             .zip(fog_volumes_uniform.0.binding())
             .zip(cluster_buffers)
-            .map(|(((params, cloud_layer_binding), fog_volumes_binding), cluster_buffers)| {
-                let (clustered_lights, index_lists, offsets_and_counts) = cluster_buffers;
-                // The sky harmonics of the view's probe (`VolumetricsUniform::sky_sh`); the
-                // zero-filled fallback when there is none or its buffer is not built yet.
-                let sky_sh = volumetrics_uniform
-                    .and_then(|u| u.sky_sh)
-                    .and_then(|id| sh_buffers.get(id))
-                    .unwrap_or(&sky_sh_fallback.0);
-                let common = || {
-                    DynamicBindGroupEntries::new_with_indices((
+            .map(
+                |(((params, cloud_layer_binding), fog_volumes_binding), cluster_buffers)| {
+                    let (clustered_lights, index_lists, offsets_and_counts) = cluster_buffers;
+                    // The sky harmonics of the view's probe (`VolumetricsUniform::sky_sh`); the
+                    // zero-filled fallback when there is none or its buffer is not built yet.
+                    let sky_sh = volumetrics_uniform
+                        .and_then(|u| u.sky_sh)
+                        .and_then(|id| sh_buffers.get(id))
+                        .unwrap_or(&sky_sh_fallback.0);
+                    let common = || {
+                        DynamicBindGroupEntries::new_with_indices((
                             (0, atmosphere_binding.clone()),
                             (1, settings_binding.clone()),
                             (2, transforms_binding.clone()),
@@ -3805,51 +4100,52 @@ pub(super) fn prepare_atmosphere_bind_groups(
                             (64, voxel_view),
                             (65, &**voxel_sampler),
                         ))
-                };
-                let material = &textures.volumetrics_material.default_view;
-                let material_b = &textures.volumetrics_material_b.default_view;
-                let shadow = &textures.volumetrics_shadow.default_view;
-                let shadow_history = &textures.volumetrics_shadow_history.default_view;
-                let scattering = &textures.volumetrics_scattering.default_view;
-                let integrated = &textures.volumetrics_integrated.default_view;
-                [
-                    render_device.create_bind_group(
-                        "volumetrics_material_bind_group",
-                        &pipeline_cache.get_bind_group_layout(&layouts.volumetrics_material),
-                        &common().extend_with_indices((
-                            (71, material),
-                            (81, fog_volumes_binding.clone()),
-                            (82, material_b),
-                        )),
-                    ),
-                    render_device.create_bind_group(
-                        "volumetrics_shadow_bind_group",
-                        &pipeline_cache.get_bind_group_layout(&layouts.volumetrics_shadow),
-                        &common().extend_with_indices(((77, shadow_history), (78, shadow))),
-                    ),
-                    render_device.create_bind_group(
-                        "volumetrics_scattering_bind_group",
-                        &pipeline_cache.get_bind_group_layout(&layouts.volumetrics_scattering),
-                        &common().extend_with_indices((
-                            (72, material),
-                            (73, scattering),
-                            (79, shadow),
-                            (83, material_b),
-                            (84, clustered_lights),
-                            (85, index_lists),
-                            (86, offsets_and_counts),
-                            (87, &shadow_bindings.point_light_depth_texture_view),
-                            (63, &textures.cloud_ground_sky.default_view),
-                            (88, sky_sh.as_entire_binding()),
-                        )),
-                    ),
-                    render_device.create_bind_group(
-                        "volumetrics_integrate_bind_group",
-                        &pipeline_cache.get_bind_group_layout(&layouts.volumetrics_integrate),
-                        &common().extend_with_indices(((74, scattering), (75, integrated))),
-                    ),
-                ]
-            });
+                    };
+                    let material = &textures.volumetrics_material.default_view;
+                    let material_b = &textures.volumetrics_material_b.default_view;
+                    let shadow = &textures.volumetrics_shadow.default_view;
+                    let shadow_history = &textures.volumetrics_shadow_history.default_view;
+                    let scattering = &textures.volumetrics_scattering.default_view;
+                    let integrated = &textures.volumetrics_integrated.default_view;
+                    [
+                        render_device.create_bind_group(
+                            "volumetrics_material_bind_group",
+                            &pipeline_cache.get_bind_group_layout(&layouts.volumetrics_material),
+                            &common().extend_with_indices((
+                                (71, material),
+                                (81, fog_volumes_binding.clone()),
+                                (82, material_b),
+                            )),
+                        ),
+                        render_device.create_bind_group(
+                            "volumetrics_shadow_bind_group",
+                            &pipeline_cache.get_bind_group_layout(&layouts.volumetrics_shadow),
+                            &common().extend_with_indices(((77, shadow_history), (78, shadow))),
+                        ),
+                        render_device.create_bind_group(
+                            "volumetrics_scattering_bind_group",
+                            &pipeline_cache.get_bind_group_layout(&layouts.volumetrics_scattering),
+                            &common().extend_with_indices((
+                                (72, material),
+                                (73, scattering),
+                                (79, shadow),
+                                (83, material_b),
+                                (84, clustered_lights),
+                                (85, index_lists),
+                                (86, offsets_and_counts),
+                                (87, &shadow_bindings.point_light_depth_texture_view),
+                                (63, &textures.cloud_ground_sky.default_view),
+                                (88, sky_sh.as_entire_binding()),
+                            )),
+                        ),
+                        render_device.create_bind_group(
+                            "volumetrics_integrate_bind_group",
+                            &pipeline_cache.get_bind_group_layout(&layouts.volumetrics_integrate),
+                            &common().extend_with_indices(((74, scattering), (75, integrated))),
+                        ),
+                    ]
+                },
+            );
 
         let render_sky_haze_resolve = render_sky_haze
             .is_some()
@@ -3921,6 +4217,7 @@ pub(super) fn prepare_atmosphere_bind_groups(
                         (61, &textures.cloud_far_grid.default_view),
                         (68, &textures.cloud_field_diff_amb.default_view),
                         (69, &sun_od_front.default_view),
+                        (89, &voxel_sun_od_front.default_view),
                     )),
                 )
             });
@@ -4107,6 +4404,7 @@ pub(super) fn prepare_atmosphere_bind_groups(
             cloud_column_map,
             cloud_ground_sky,
             cloud_sun_od,
+            cloud_voxel_sun_od,
             cloud_shadow_temporal,
             render_sky_clouds,
             render_sky_haze,
@@ -4201,6 +4499,17 @@ fn cloud_reference_def() -> Vec<bevy_shader::ShaderDefVal> {
     if std::env::var("CLOUD_REF_SEED2").is_ok() {
         defs.push("CLOUD_REF_SEED2".into());
     }
+    // `CLOUD_REF_SEED=<0..15>`: an independent reference sample stream (one bit def per bit).
+    if let Some(seed) = std::env::var("CLOUD_REF_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        for bit in 0..4 {
+            if seed & (1 << bit) != 0 {
+                defs.push(format!("CLOUD_REF_SEED_B{bit}").into());
+            }
+        }
+    }
     if std::env::var("CLOUD_REF_QUAD_T").is_ok() {
         defs.push("CLOUD_REF_QUAD_T".into());
     }
@@ -4242,6 +4551,13 @@ fn cloud_reference_def() -> Vec<bevy_shader::ShaderDefVal> {
 /// - `ATM_DBG_NO_CLOUD_MOTION`: reproject the cloud history without the wind displacement.
 /// - `ATM_DBG_NO_THIN_SHADOW`: no thin-layer (cirrus) shadow in the cloud shadow map's alpha.
 /// - `ATM_DBG_ESC_FALLBACK`: the out-of-field escape/column estimate everywhere (validation).
+/// - `ATM_DBG_GRID_IN_VOXEL`: the sun optical-depth grid also inside fine-voxel voxel clouds
+///   (before the interim fix that gives them the full tap march; comparison only). Turns the
+///   voxel cloud's own volume off ([`cloud_voxel_sun_od_enabled`]).
+/// - `ATM_DBG_VOXEL_TAPS`: the full tap march inside fine-voxel voxel clouds (the interim path
+///   before the voxel cloud's own sun optical-depth volume; comparison only).
+/// - `ATM_DBG_VOXEL_SUN_OD_CELL_LOD`: the voxel cloud's sun optical-depth volume marched at its
+///   cell's footprint LOD instead of the global grid's first tap LOD.
 /// - `ATM_DBG_ESC_FIELD_ONLY`: the cloud field's escape probability only (no local estimate).
 /// - `ATM_DBG_ESC_ZERO`: zero escape probability (the infinitely thick multiple-scattering limit).
 /// - `ATM_DBG_HAZE_FAR_MARCH`: off the cloud shadow map, the atmosphere's in-scattering marches
@@ -4277,6 +4593,29 @@ fn cloud_reference_def() -> Vec<bevy_shader::ShaderDefVal> {
 ///   (isotropic U / 4 pi).
 /// - `ATM_DBG_REF_CLOUD_SUN`: with `CLOUD_REFERENCE`, only the paths whose every event is a cloud
 ///   scatter (the clouds' own sunlight, all orders; no sky, ground or haze light).
+/// - `ATM_DBG_REF_NO_CLEAR_REENTRY`: with `CLOUD_REFERENCE`, a path ends where it reaches a cloud
+///   scatter from another cloud scatter across at least one cloud-field cell of clear air (the
+///   cloud-to-cloud and lobe-to-lobe light the realtime diffusion solve's Marshak faces lose,
+///   bevy-e3a.16; `clouds_raymarch.wesl` `ref_clear_gap`). Measurement only.
+/// - `ATM_DBG_DIFF_CELL_AVG_SOURCE`: the cloud field's diffusion source from the cell average of the
+///   sun transmittance instead of its value at the cell centre (bevy-e3a.14; `cloud_field.wesl`).
+/// - `ATM_DBG_DIFF_NO_SPLIT`: with `ATM_DBG_DIFF_CELL_AVG_SOURCE`, no split of the sunlit cells' deposit
+///   between the node and the face (the whole cell average at the node).
+/// - `ATM_DBG_DIFF_GHOST_READOUT`: the clear cells next to the cloud read each cloud neighbour's
+///   ghost value `2 U_f - U_c` (the Marshak face value plus the beam and split terms, clamped at 0)
+///   instead of the node value `U_c` (`cloud_field.wesl` `diffusion_ghost`). Off by default.
+/// - `ATM_DBG_NO_VIEW_TMS`: turns off the view-leg forward-scatter correction (on by default: the
+///   direct in-scatter, sun and forward-peak beam, composited with the delta-scaled view
+///   transmittance `exp(-(1 - f) tau_view)`, `f = 0.502` the phase fit's diffraction lobe; TMS,
+///   Nakajima & Tanaka 1988; bevy-e3a.17, `cloud_lighting.wesl`).
+/// - `ATM_DBG_VIEW_TMS_G2`: the same with f = g^2 (capped at x100): the probe; overshoots.
+/// - `ATM_DBG_CLOUD_EXCHANGE`: cloud-to-cloud exchange of the sun's diffuse light in the diffusion
+///   solve: each open cloud face gathers the outgoing flux of the cloud faces it sees across clear
+///   air (5 directions, <= 8 cells) as incoming Marshak flux (bevy-e3a.16, `cloud_field.wesl`
+///   `diffusion_exchange_in`). Off by default.
+/// - `ATM_DBG_DIFF_OLD_EDDINGTON`: the former diffusion form D = 1 / (3 (1 - g^2) sigma), source
+///   (1 + g') sigma' T', no beam flux in the Marshak faces (before bevy-e3a.15; `cloud_field.wesl`,
+///   `cloud_lighting.wesl`).
 /// - `ATM_DBG_NO_COARSE`: fine samples everywhere from the ray start, no step budget (with `ATM_DBG_NO_SDF_SKIP`:
 ///   the ground-truth march for validating empty-space skipping).
 /// - `ATM_DBG_SKY_SH_LUT_TOP`: with `CLOUD_SKY_SH_BOUNDARY=1`, the diffusion solve's sky
@@ -4362,6 +4701,58 @@ pub(crate) fn cloud_sun_od_enabled() -> bool {
             Ok("0") | Ok("off") | Ok("false")
         )
     })
+}
+
+/// `CLOUD_VOXEL_SUN_OD` (default on with the grid, `=0` off): a sun optical-depth volume fitted
+/// to the voxel cloud's box (`cloud_field.wesl` `voxel_sun_od`) takes the global grid's place
+/// inside it, and the global grid's voxels in the box keep only the integral beyond it. Off, or
+/// with `ATM_DBG_VOXEL_TAPS` (the full tap march inside fine-voxel clouds, the interim path) or
+/// `ATM_DBG_GRID_IN_VOXEL` (the global grid inside the box, the old path) in `ATMOSPHERE_DBG`:
+/// those paths, for comparison.
+pub(crate) fn cloud_voxel_sun_od_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let dbg = std::env::var("ATMOSPHERE_DBG").unwrap_or_default();
+        cloud_sun_od_enabled()
+            && !matches!(
+                std::env::var("CLOUD_VOXEL_SUN_OD").as_deref(),
+                Ok("0") | Ok("off") | Ok("false")
+            )
+            && !dbg
+                .split(',')
+                .any(|d| d == "ATM_DBG_VOXEL_TAPS" || d == "ATM_DBG_GRID_IN_VOXEL")
+    })
+}
+
+pub(crate) fn cloud_voxel_sun_od_defs() -> Vec<bevy_shader::ShaderDefVal> {
+    if cloud_voxel_sun_od_enabled() {
+        vec!["CLOUD_VOXEL_SUN_OD".into()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The voxel cloud box's sun optical-depth volume for an NVDF of `dims` voxels: one cell per
+/// voxel, capped at [`CLOUD_VOXEL_SUN_OD_MAX`] (the pack's parkouring cloud: 104 x 48 x 104).
+/// `CLOUD_VOXEL_SUN_OD_HALF=1` halves it horizontally (52 x 48 x 52), for comparison: at the
+/// 8x parkouring cloud (backlit, sun 20 deg) mean |luminance error| against
+/// `ATM_DBG_LIGHT_BRUTE` 2.29 / 255 against 1.37 at full resolution, for ~0.13 ms less of the
+/// pass per frame (M5, noisy).
+pub(crate) fn voxel_sun_od_resolution(dims: Extent3d) -> Extent3d {
+    static HALF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let half = *HALF.get_or_init(|| {
+        matches!(
+            std::env::var("CLOUD_VOXEL_SUN_OD_HALF").as_deref(),
+            Ok("1") | Ok("on") | Ok("true")
+        )
+    });
+    let [mx, my, mz] = CLOUD_VOXEL_SUN_OD_MAX;
+    let div = if half { 2 } else { 1 };
+    Extent3d {
+        width: dims.width.div_ceil(div).clamp(1, mx),
+        height: dims.height.clamp(1, my),
+        depth_or_array_layers: dims.depth_or_array_layers.div_ceil(div).clamp(1, mz),
+    }
 }
 
 pub(crate) fn cloud_sun_od_defs() -> Vec<bevy_shader::ShaderDefVal> {

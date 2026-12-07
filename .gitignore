@@ -63,3 +63,4 @@ assets/volumes/nubis/
 .beads/proxieddb/
 *.gate.lock*
 .beads/
+__pycache__/

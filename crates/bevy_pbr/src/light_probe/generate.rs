@@ -63,8 +63,8 @@ use bevy_render::{
 // [GGX convolution]: https://gpuopen.com/download/Bounded_VNDF_Sampling_for_Smith-GGX_Reflections.pdf
 // [Manson and Sloan]: https://doi.org/10.1111/cgf.12822
 
-use bevy_light::{EnvironmentMapLight, GeneratedEnvironmentMapLight};
 use bevy_diagnostic::FrameCount;
+use bevy_light::{EnvironmentMapLight, GeneratedEnvironmentMapLight};
 use tracing::info;
 
 use crate::environment_map::EnvironmentMapExposures;

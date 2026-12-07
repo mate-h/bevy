@@ -1066,7 +1066,10 @@ pub fn prepare_lights(
     ambient_light: Res<GlobalAmbientLight>,
     point_light_shadow_map: Res<PointLightShadowMap>,
     directional_light_shadow_map: Res<DirectionalLightShadowMap>,
-    mut shadow_render_phases: ResMut<ViewBinnedRenderPhases<Shadow>>,
+    (mut shadow_render_phases, mut dirty_specializations): (
+        ResMut<ViewBinnedRenderPhases<Shadow>>,
+        ResMut<DirtySpecializations>,
+    ),
     (
         mut max_directional_lights_warning_emitted,
         mut max_rect_lights_warning_emitted,
@@ -1652,10 +1655,13 @@ pub fn prepare_lights(
         for face_index in 0..6 {
             let retained_view_entity =
                 RetainedViewEntity::new(*light_main_entity, None, face_index);
-            shadow_render_phases.prepare_for_new_frame(
+            // A newly created or recreated phase has empty bins: re-queue its meshes.
+            if shadow_render_phases.prepare_for_new_frame(
                 retained_view_entity,
                 gpu_preprocessing_support.max_supported_mode,
-            );
+            ) {
+                dirty_specializations.views.insert(retained_view_entity);
+            }
             live_shadow_mapping_lights.insert(retained_view_entity);
         }
     }
@@ -1719,10 +1725,12 @@ pub fn prepare_lights(
             );
         }
 
-        shadow_render_phases.prepare_for_new_frame(
+        if shadow_render_phases.prepare_for_new_frame(
             retained_view_entity,
             gpu_preprocessing_support.max_supported_mode,
-        );
+        ) {
+            dirty_specializations.views.insert(retained_view_entity);
+        }
         live_shadow_mapping_lights.insert(retained_view_entity);
     }
 
@@ -2060,8 +2068,13 @@ pub fn prepare_lights(
                 // Subsequent views with the same light entity will **NOT** reuse the same shadow map
                 // (Because the cascades are unique to each view)
                 // TODO: Implement GPU culling for shadow passes.
-                shadow_render_phases
-                    .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
+                // A recreated phase (e.g. the camera's `NoIndirectDrawing` changed the mode) has
+                // empty bins: re-queue its meshes.
+                if shadow_render_phases
+                    .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode)
+                {
+                    dirty_specializations.views.insert(retained_view_entity);
+                }
                 live_shadow_mapping_lights.insert(retained_view_entity);
             }
         }

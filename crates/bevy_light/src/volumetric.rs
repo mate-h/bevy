@@ -25,8 +25,8 @@ pub struct VolumetricLight;
 ///
 /// Requires using WebGPU on Wasm builds.
 ///
-/// A camera that also has the atmosphere's froxel volumetrics enabled
-/// (`bevy_pbr::VolumetricsSettings { enabled: true }`) skips the per-pixel
+/// A camera whose atmosphere froxel volumetrics run (`bevy_pbr::VolumetricsSettings`
+/// enabled, with cloud layers and without MSAA) skips the per-pixel
 /// volumetric fog pass: the froxel grid consumes the scene's [`FogVolume`]s and
 /// scatters the [`VolumetricLight`] point and spot lights instead, with the
 /// settings below (ambient, jitter, step count) unused.
