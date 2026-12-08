@@ -57,7 +57,7 @@ import bevy_render::maths::PI;
 import package::light_probe::environment_sh::{EnvironmentMapSh, sh9_basis, ENVIRONMENT_SH_MAX_EXCESS};
 @if(VOLUMETRICS_SCATTERING)
 import package::atmosphere::{
-    functions::{cloud_column_map, sample_density_lut_mie_g_sigma},
+    functions::{cloud_column_map, sample_density_lut_mie_g_sigma, sample_ground_irradiance_lut},
     clouds::{cloud_column_map_origin, CLOUD_COLUMN_MAP_EXTENT_M},
 };
 
@@ -336,10 +336,14 @@ fn scattering(@builtin(global_invocation_id) id: vec3<u32>) {
 /// through the actual phase functions, as the sun term. The result is scaled by the probe's
 /// exposure, `ambient_scale`, and the local cloud occlusion of the sky
 /// (`sky_ambient_cloud_occlusion`).
+/// Without a probe (`sky_sh_exposure` 0), the fog alone takes `fog_ambient_without_probe`.
 @if(VOLUMETRICS_SCATTERING)
 fn sky_ambient_scattering(s: FroxelSample, r: f32, up: vec3<f32>, air_scattering: vec3<f32>, fog_scattering: vec3<f32>, g: f32) -> vec3<f32> {
-    if (volumetrics.sky_sh_exposure <= 0.0 || volumetrics.ambient_scale <= 0.0) {
+    if (volumetrics.ambient_scale <= 0.0) {
         return vec3(0.0);
+    }
+    if (volumetrics.sky_sh_exposure <= 0.0) {
+        return fog_scattering * fog_ambient_without_probe(s.pos, r, up) * volumetrics.ambient_scale;
     }
     let inv_exposure = 1.0 / volumetrics.sky_sh_exposure;
     let y = sh9_basis(s.dir);
@@ -367,6 +371,43 @@ fn sky_ambient_scattering(s: FroxelSample, r: f32, up: vec3<f32>, air_scattering
         l *= sky_ambient_cloud_occlusion(s.pos, up, inv_exposure);
     }
     return l;
+}
+
+/// The fog's sky ambient radiance when the view has no sky probe: isotropic, from the air's
+/// multiple-scattering LUT and the cloud column map. The air needs none of it: its
+/// multiple-scattering term (in the sun loop, as in the far haze march) is this light already.
+///
+/// Psi_ms (Hillaire 2020, the multiscattering LUT) is the isotropic radiance of the second and
+/// higher scattering orders per unit sun illuminance: the sphere-averaged clear sky and ground
+/// radiance without the direct sun (L_2nd = ∫ L' p_u dω with p_u = 1 / 4π, times the
+/// geometric-series factor F_ms). For an isotropic radiance any phase function integrates to
+/// 1, so the fog's in-scatter is sigma_s x that radiance, g playing no part. Unlike the sun loop's
+/// multiple-scattering term it is not multiplied by the froxel's sun visibility: a cloud that
+/// shadows the sun hides only part of the sky. That part is the ratio of the column map's
+/// cloud-occluded sky irradiance at the froxel's ground column (as in
+/// `sky_ambient_cloud_occlusion`) to the clear-sky ground irradiance LUT's, both on the
+/// upward-facing ground, clamped to [0, 1]; 1 outside the column map or without clouds.
+@if(VOLUMETRICS_SCATTERING)
+fn fog_ambient_without_probe(pos: vec3<f32>, r: f32, up: vec3<f32>) -> vec3<f32> {
+    var radiance = vec3(0.0);
+    var e_clear = vec3(0.0);
+    for (var light_i = 0u; light_i < lights.n_directional_lights; light_i++) {
+        let light = &lights.directional_lights[light_i];
+        let mu_light = dot((*light).direction_to_light, up);
+        radiance += (*light).color.rgb * sample_multiscattering_lut(r, mu_light);
+        e_clear += (*light).color.rgb * sample_ground_irradiance_lut(mu_light);
+    }
+    var occlusion = 1.0;
+    @if(CLOUD_COLUMN_MAP) {
+        let camera_xz = get_view_position().xz;
+        let uv = (pos.xz - cloud_column_map_origin(camera_xz)) / (2.0 * CLOUD_COLUMN_MAP_EXTENT_M);
+        let e_clear_mean = mean3(e_clear);
+        if (all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)) && e_clear_mean > 0.0) {
+            let e_column = textureSampleLevel(cloud_column_map, atmosphere_lut_sampler, uv, 0.0).gba / view.exposure;
+            occlusion = saturate(mean3(e_column) / e_clear_mean);
+        }
+    }
+    return radiance * occlusion;
 }
 
 /// The local cloud occlusion of the sky ambient at a froxel: the ground-skylight column map's

@@ -26,13 +26,13 @@
 //!   `ATMOSPHERE_CLOUD_ISOLATE=1` (start with the clouds alone on black, `CloudIsolation`; I toggles),
 //!   `ATMOSPHERE_HERO_CLEAR=0` (keep the sky's cumulus around it; by default a `CloudInfluence` clears it),
 //!   `ATMOSPHERE_LUT_MODE`.
-//! - Near-field froxel volumetrics (`VolumetricsSettings`, Phase 2): `ATMOSPHERE_FROXELS=1`
-//!   enables the grid (8 px tiles x 64 slices to 128 m; the haze march then covers only the far
-//!   field, and the camera's `VolumetricFog` per-pixel pass is skipped: the grid consumes the
-//!   `FogVolume`s), `ATMOSPHERE_FROXEL_DISTANCE=<m>` its range, `ATMOSPHERE_FROXEL_FOG=<1/m>` a
+//! - Near-field froxel volumetrics (`VolumetricsSettings`, Phase 2): on by default,
+//!   `ATMOSPHERE_FROXELS=0` turns the grid off (8 px tiles x 64 slices to 128 m; the haze march
+//!   then covers only the far field, and the camera's `VolumetricFog` per-pixel pass is skipped:
+//!   the grid consumes the `FogVolume`s), `ATMOSPHERE_FROXEL_DISTANCE=<m>` its range, `ATMOSPHERE_FROXEL_FOG=<1/m>` a
 //!   height fog extinction at the ground (`ATMOSPHERE_FROXEL_FOG_FALLOFF=<1/m>`, default 0.01),
-//!   `ATMOSPHERE_FROXEL_AMBIENT=<scale>` the sky ambient's scale (default 1; the grid turns on the
-//!   camera's atmosphere probe, whose harmonics are the ambient).
+//!   `ATMOSPHERE_FROXEL_AMBIENT=<scale>` the sky ambient's scale (default 1; the harmonics of the
+//!   camera's atmosphere probe with `ATMOSPHERE_IBL=1`, else the air's multiple scattering).
 //!   `ATMOSPHERE_FROXEL_TEST_LIGHT=1|<lm>` spawns a shadow-casting `VolumetricLight` point light
 //!   (1e9 lm, or the given flux), a `FogVolume` box (sigma_t 0.02/m, a ~200 m visibility fog;
 //!   `ATMOSPHERE_FROXEL_TEST_FOG=<1/m>`) and occluders in front of the hero camera so local-light
@@ -1047,7 +1047,7 @@ fn settings_panel() -> impl Scene {
             --
             @settings_page(Page::Froxels)
             Children [
-                @setting_row("Enabled (0 / 1; needs ATMOSPHERE_FROXELS=1)", Setting::FroxelEnabled, 0.0, 1.0, 0)
+                @setting_row("Enabled (0 / 1; not with ATMOSPHERE_FROXELS=0)", Setting::FroxelEnabled, 0.0, 1.0, 0)
                 --
                 @setting_row("Grid range d_max (m)", Setting::FroxelDistance, 16.0, 512.0, 0)
                 --
@@ -1946,13 +1946,13 @@ fn setup_camera_fog(
             }
         },
     ));
-    // `ATMOSPHERE_FROXELS=1`: the near-field froxel grid (`VolumetricsSettings`), with an
-    // optional height fog (`ATMOSPHERE_FROXEL_FOG=<1/m>` extinction at the ground,
+    // The near-field froxel grid (`VolumetricsSettings`; `ATMOSPHERE_FROXELS=0` leaves it off), with
+    // an optional height fog (`ATMOSPHERE_FROXEL_FOG=<1/m>` extinction at the ground,
     // `ATMOSPHERE_FROXEL_FOG_FALLOFF=<1/m>`), range (`ATMOSPHERE_FROXEL_DISTANCE=<m>`), sky
-    // ambient scale (`ATMOSPHERE_FROXEL_AMBIENT=<scale>`, 0 = none; the ambient needs the
-    // camera's atmosphere probe, turned on below) and the transparent-mesh apply
+    // ambient scale (`ATMOSPHERE_FROXEL_AMBIENT=<scale>`, 0 = none; the probe's harmonics with
+    // `ATMOSPHERE_IBL`, else the air's multiple scattering) and the transparent-mesh apply
     // (`ATMOSPHERE_FROXEL_TRANSPARENT=0` turns it off).
-    if std::env::var("ATMOSPHERE_FROXELS").is_ok() {
+    if froxels_enabled() {
         let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok());
         let defaults = VolumetricsSettings::default();
         camera.insert(VolumetricsSettings {
@@ -1991,11 +1991,10 @@ fn setup_camera_fog(
         camera.insert(TemporalAntiAliasing::default());
     }
     // `ATMOSPHERE_IBL=1`: the atmosphere drives reflections and ambient lighting (IBL) for this
-    // view (off by default while debugging the clouds; on with `ATMOSPHERE_OBJECTS`, and with
-    // `ATMOSPHERE_FROXELS`, whose sky ambient is the probe's harmonics).
-    let ibl = std::env::var("ATMOSPHERE_IBL").is_ok()
-        || std::env::var("ATMOSPHERE_OBJECTS").is_ok()
-        || std::env::var("ATMOSPHERE_FROXELS").is_ok();
+    // view (off by default while debugging the clouds; on with `ATMOSPHERE_OBJECTS`). The froxel
+    // grid's sky ambient uses its harmonics when present (the probe costs ~0.57 ms/frame, M1 Pro).
+    let ibl =
+        std::env::var("ATMOSPHERE_IBL").is_ok() || std::env::var("ATMOSPHERE_OBJECTS").is_ok();
     if ibl {
         camera.insert(AtmosphereEnvironmentMapLight::default());
     }
@@ -2170,11 +2169,11 @@ fn setup_terrain_scene(
                     .with_rotation(Quat::from_rotation_y(0.4 * i as f32)),
             ));
         }
-        // With `ATMOSPHERE_FROXELS`, two alpha-blended panes facing the hero camera at 30 and
+        // With the froxel grid, two alpha-blended panes facing the hero camera at 30 and
         // 100 m, inside the grid: the froxel aerial perspective of transparent meshes
         // (`VOLUMETRICS_APPLY_MESH`; opaque meshes get theirs from `render_sky`'s composite).
         // Both subtend ~6 degrees; the far one is offset sideways so the near one does not cover it.
-        if std::env::var("ATMOSPHERE_FROXELS").is_ok() {
+        if froxels_enabled() {
             for (distance, half_size, z, color) in [
                 (30.0, 1.5, 0.0, Color::srgba(0.9, 0.2, 0.15, 0.6)),
                 (100.0, 5.0, 14.0, Color::srgba(0.15, 0.3, 0.9, 0.6)),
@@ -2837,6 +2836,11 @@ fn window_size() -> (u32, u32) {
 /// Background (headless capture) run: `ATMOSPHERE_BACKGROUND`, or any capture setting (a
 /// screenshot, a dump or a fixed exit), so a script that forgets the flag never pops a focused
 /// window; `ATMOSPHERE_FOREGROUND=1` keeps a visible, focused window for a capture.
+/// The near-field froxel grid: on unless `ATMOSPHERE_FROXELS=0`.
+fn froxels_enabled() -> bool {
+    std::env::var("ATMOSPHERE_FROXELS").as_deref() != Ok("0")
+}
+
 fn background_run() -> bool {
     std::env::var("ATMOSPHERE_FOREGROUND").is_err()
         && [

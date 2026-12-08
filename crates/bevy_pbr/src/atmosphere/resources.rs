@@ -726,6 +726,8 @@ impl AtmosphereBindGroupLayouts {
         let volumetrics_scattering = BindGroupLayoutDescriptor::new(
             "volumetrics_scattering_bind_group_layout",
             &volumetrics_entries().extend_with_indices((
+                // Clear-sky ground irradiance: the reference of the fog's no-probe sky ambient.
+                (62, texture_2d(TextureSampleType::default())),
                 (72, volume_in()),
                 (73, volume_out()),
                 (79, volume_in()),
@@ -3098,10 +3100,11 @@ pub(super) fn prepare_volumetrics_uniforms(
     mut per_view: ResMut<super::node::PerViewLutState>,
     fog_volumes: Res<super::volumetrics::ExtractedFogVolumes>,
     mut fog_volumes_uniform: ResMut<super::volumetrics::FogVolumesUniform>,
-    (probes, probe_source, exposures): (
+    (probes, probe_source, exposures, sh_buffers): (
         Query<(Entity, &super::environment::AtmosphereEnvironmentMap)>,
         Res<super::environment::AtmosphereProbeSource>,
         Res<crate::environment_map::EnvironmentMapExposures>,
+        Res<EnvironmentMapShBuffers>,
     ),
     mut commands: Commands,
 ) {
@@ -3134,7 +3137,10 @@ pub(super) fn prepare_volumetrics_uniforms(
                         == Some(entity)
                 })
             })
-            .map(|(_, probe)| probe.environment_map.id());
+            .map(|(_, probe)| probe.environment_map.id())
+            // A probe without generated harmonics (no `GeneratedEnvironmentMapLight` yet) binds
+            // the zero-filled fallback: no harmonics, so the shader's no-probe path applies.
+            .filter(|id| sh_buffers.get(*id).is_some());
         params.sky_sh_exposure = sky_sh.map_or(0.0, |id| exposures.get(id));
         // The shadow volume's history is last frame's volume when the passes wrote it into the
         // texture bound as history this frame (a resize is a new texture) and the previous view
@@ -4137,6 +4143,7 @@ pub(super) fn prepare_atmosphere_bind_groups(
                             "volumetrics_scattering_bind_group",
                             &pipeline_cache.get_bind_group_layout(&layouts.volumetrics_scattering),
                             &common().extend_with_indices((
+                                (62, &textures.ground_irradiance_lut.default_view),
                                 (72, material),
                                 (73, scattering),
                                 (79, shadow),

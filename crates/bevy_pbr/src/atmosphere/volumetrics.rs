@@ -90,6 +90,12 @@ pub struct VolumetricsSettings {
     /// slide 44 exposes an "ambient" intensity per fog volume so interiors are not lit by the
     /// sky through their walls. This is the view-wide scale; a per-`FogVolume` scale (RDR2's) is
     /// a follow-up (it needs a field on `bevy_light::FogVolume`). 0 disables the ambient.
+    ///
+    /// The harmonics come from the camera's [`bevy_light::AtmosphereEnvironmentMapLight`] probe.
+    /// Without one, the air keeps only the atmosphere's multiple-scattering term (as the far
+    /// haze march) and the fog takes that term's isotropic radiance in place of the sky
+    /// ambient, scaled by the cloud occlusion of the skylight at its ground column (the cloud
+    /// column map over the clear-sky ground irradiance).
     pub ambient_scale: f32,
     /// Whether alpha-blended meshes take the grid's aerial perspective in the transparent pass
     /// (`VOLUMETRICS_APPLY_MESH`: colour x T + L from the integrated volume, W14 p.44). Opaque
